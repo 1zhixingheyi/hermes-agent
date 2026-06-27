@@ -610,6 +610,351 @@ def _build_markdown_post_rows(content: str) -> List[List[Dict[str, str]]]:
     return rows or [[{"tag": "md", "text": content}]]
 
 
+# ---------------------------------------------------------------------------
+# Markdown Table → CardKit v2 Interactive Card
+# ---------------------------------------------------------------------------
+
+_TABLE_MAX_COLUMNS = 50  # CardKit v2 limit per table
+_TABLE_MAX_PER_CARD = 5  # CardKit v2 limit per card
+
+# Separator row: |---|:---:|---:  etc.
+_TABLE_SEPARATOR_LINE_RE = re.compile(
+    r'^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*){1,}\|?\s*$'
+)
+
+
+def _clean_cell_for_lark_md(text: str) -> str:
+    """Clean cell content for CardKit lark_md data_type.
+
+    Keep **bold** and [links](url) — they wrap naturally.
+    Strip inline code backticks — lark_md renders them as non-breaking
+    code pills that cause catastrophic wrapping in narrow columns.
+    Replace regular spaces with non-breaking spaces (\xa0) in short
+    label-like content (≤20 chars) to prevent premature word-wrap
+    splitting like '① Win+H' → '①' / 'Win+H'.
+    """
+    text = text.strip()
+    # Remove inline code backticks — code pills don't wrap in narrow cells
+    text = re.sub(r'`([^`]+)`', r'\1', text)
+    # Use non-breaking space for short cell content — prevents the cell
+    # from splitting at a space into ugly multi-line fragments.
+    # Only for short cells; long content should still wrap naturally.
+    if len(text) <= 20:
+        text = text.replace(' ', '\xa0')
+    return text
+
+
+def _clean_cell_plain(text: str) -> str:
+    """Strip markdown to plain text — fallback for data_type=text columns."""
+    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
+    text = re.sub(r'__(.+?)__', r'\1', text)
+    text = re.sub(r'\*([^*]+?)\*', r'\1', text)
+    text = re.sub(r'`([^`]+)`', r'\1', text)
+    text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
+    return text.strip()
+
+
+def _split_table_row(line: str) -> list:
+    """Split a markdown table row into stripped cell values."""
+    stripped = line.strip()
+    if stripped.startswith('|'):
+        stripped = stripped[1:]
+    if stripped.endswith('|'):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split('|')]
+
+
+def _parse_markdown_tables(content: str) -> list:
+    """Parse content into ordered blocks of text and table segments.
+
+    Returns list of dicts:
+      {"type": "text", "content": "..."} — non-table markdown text
+      {"type": "table", "columns": [...], "rows": [[...], ...]} — parsed table
+    Tables inside fenced code blocks are preserved as text.
+    """
+    lines = content.split('\n')
+    blocks: list = []
+    text_buf: list = []
+    in_fence = False
+
+    def _flush_text():
+        nonlocal text_buf
+        if text_buf:
+            joined = '\n'.join(text_buf).strip()
+            if joined:
+                blocks.append({"type": "text", "content": joined})
+        text_buf = []
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip()
+
+        if stripped.startswith('```'):
+            in_fence = not in_fence
+            text_buf.append(line)
+            i += 1
+            continue
+
+        if in_fence:
+            text_buf.append(line)
+            i += 1
+            continue
+
+        # Detect table: current line has | and next line is a GFM separator
+        if (
+            '|' in line
+            and i + 1 < len(lines)
+            and _TABLE_SEPARATOR_LINE_RE.match(lines[i + 1])
+        ):
+            _flush_text()
+            header_cells = _split_table_row(line)
+            table_rows: list = []
+            j = i + 2
+            while j < len(lines):
+                row_line = lines[j].strip()
+                if not row_line or '|' not in row_line:
+                    break
+                cells = _split_table_row(row_line)
+                table_rows.append(cells)
+                j += 1
+
+            columns = [_clean_cell_for_lark_md(c) for c in header_cells][:_TABLE_MAX_COLUMNS]
+            parsed_rows: list = []
+            for row_cells in table_rows:
+                clean = [_clean_cell_for_lark_md(c) for c in row_cells]
+                while len(clean) < len(columns):
+                    clean.append('')
+                parsed_rows.append(clean[:len(columns)])
+
+            if columns and parsed_rows:
+                blocks.append({"type": "table", "columns": columns, "rows": parsed_rows})
+            else:
+                # Malformed table — keep as text
+                text_buf.extend([line] + lines[i + 1:j])
+            i = j
+            continue
+
+        text_buf.append(line)
+        i += 1
+
+    _flush_text()
+    return blocks
+
+
+def _calc_first_col_width(columns: list, rows: list) -> str:
+    """Calculate fixed pixel width for the first (label) column.
+
+    Based on Feishu design spec: content padding 12px each side,
+    font 14px Regular. First column is the row label (frozen on mobile),
+    so it needs enough space for the longest label without being too wide.
+
+    Range: [80px, 150px] per CardKit [80, 600]px constraint.
+    """
+    if not columns:
+        return "100px"
+    # Measure longest cell in first column (plain text)
+    max_len = len(_clean_cell_plain(columns[0]))
+    for row in rows:
+        if row:
+            max_len = max(max_len, len(_clean_cell_plain(row[0])))
+    # Chinese chars ~14px wide, English ~8px. Use ~11px average.
+    # Add 24px for padding (12px each side).
+    needed = max_len * 11 + 24
+    return f"{max(80, min(needed, 150))}px"
+
+
+def _build_cardkit_table_element(columns: list, rows: list) -> dict:
+    """Build a CardKit v2 table component following Feishu design spec.
+
+    Design decisions based on official Feishu Table Design Specification:
+    - row_height: custom "40px" — between low(32) and middle(44),
+      matches compact-but-readable information density
+    - First column: fixed pixel width (it's the row label, frozen on mobile)
+    - Other columns: "auto" — let CardKit layout engine distribute based
+      on actual card width (PC 605px / mobile 302px). This is better than
+      manual percentages because the engine knows the real available width.
+    - data_type: lark_md — supports **bold** and [links] in cells
+    - freeze_first_column: true — label stays visible during horizontal scroll
+    - vertical_align: center, horizontal_align: left (per design spec for text)
+    """
+    first_col_width = _calc_first_col_width(columns, rows)
+
+    col_defs = []
+    for idx, name in enumerate(columns):
+        col_def = {
+            "name": f"col_{idx}",
+            "display_name": _clean_cell_plain(name).replace(' ', '\xa0') if len(_clean_cell_plain(name)) <= 20 else _clean_cell_plain(name),
+            "data_type": "lark_md",
+            "vertical_align": "center",
+            "horizontal_align": "left",
+        }
+        if idx == 0:
+            col_def["width"] = first_col_width
+        else:
+            col_def["width"] = "auto"
+        col_defs.append(col_def)
+
+    row_data = []
+    for cells in rows:
+        row_obj = {}
+        for idx, val in enumerate(cells):
+            row_obj[f"col_{idx}"] = val
+        row_data.append(row_obj)
+
+    return {
+        "tag": "table",
+        "page_size": min(max(len(row_data), 1), 10),
+        "row_height": "40px",
+        "freeze_first_column": True,
+        "columns": col_defs,
+        "rows": row_data,
+        "header_style": {
+            "text_align": "left",
+            "text_size": "normal",
+            "background_style": "grey",
+            "text_color": "default",
+            "bold": True,
+            "lines": 2,
+        },
+    }
+
+
+def _convert_table_to_md_list(content: str) -> str:
+    """Convert GFM pipe tables to structured markdown lists.
+
+    CardKit table component truncates cell content with ellipsis and requires
+    hover/click to see full text. This is unacceptable when the user needs to
+    see ALL content at a glance.
+
+    Instead, convert each table row into a bold-header + bullet list block:
+      **维度值**
+      • 列1: 值1
+      • 列2: 值2
+
+    This uses post-type md rendering which wraps text naturally — no
+    truncation, no horizontal scrolling, all content visible.
+    """
+    lines = content.split('\n')
+    out: list = []
+    in_fence = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip()
+
+        if stripped.startswith('```'):
+            in_fence = not in_fence
+            out.append(line)
+            i += 1
+            continue
+        if in_fence:
+            out.append(line)
+            i += 1
+            continue
+
+        # Detect table: line has | and next line is separator
+        if (
+            '|' in line
+            and i + 1 < len(lines)
+            and _TABLE_SEPARATOR_LINE_RE.match(lines[i + 1])
+        ):
+            header_cells = _split_table_row(line)
+            headers = [_clean_cell_plain(c) for c in header_cells]
+            j = i + 2
+            while j < len(lines):
+                row_line = lines[j].strip()
+                if not row_line or '|' not in row_line:
+                    break
+                cells = _split_table_row(row_line)
+                cells = [_clean_cell_plain(c) for c in cells]
+
+                # First cell = row title, rest = key-value pairs
+                if cells and cells[0]:
+                    title = cells[0]
+                else:
+                    title = f"行 {j - i - 1}"
+
+                out.append(f"\n**{title}**")
+                for idx in range(1, len(headers)):
+                    if idx < len(cells):
+                        val = cells[idx]
+                    else:
+                        val = ""
+                    header_label = headers[idx] if idx < len(headers) else ""
+                    out.append(f"• {header_label}: {val}")
+                out.append("")  # blank line between rows
+                j += 1
+
+            i = j
+            continue
+
+        out.append(line)
+        i += 1
+
+    return '\n'.join(out)
+
+
+def _build_interactive_card_with_tables(content: str) -> str:
+    """Build a CardKit v2 (schema 2.0) interactive card from content with tables.
+
+    Splits content into text segments and table segments. Text → markdown
+    elements; tables → native CardKit table elements (up to 5 per card; excess
+    tables fall back to code-block rendering).
+    Returns JSON string for msg_type="interactive".
+    """
+    blocks = _parse_markdown_tables(content)
+
+    elements: list = []
+    table_count = 0
+    for block in blocks:
+        if block["type"] == "text":
+            elements.append({"tag": "markdown", "content": block["content"]})
+        elif block["type"] == "table":
+            if table_count < _TABLE_MAX_PER_CARD:
+                elements.append(
+                    _build_cardkit_table_element(block["columns"], block["rows"])
+                )
+                table_count += 1
+            else:
+                # Exceeded CardKit table limit — render as code block
+                parts = ["| " + " | ".join(block["columns"]) + " |"]
+                parts.append("| " + " | ".join("---" for _ in block["columns"]) + " |")
+                for row in block["rows"]:
+                    parts.append("| " + " | ".join(row) + " |")
+                elements.append({
+                    "tag": "markdown",
+                    "content": "```\n" + "\n".join(parts) + "\n```",
+                })
+
+    # Extract a title from the first heading in the content
+    title = "📊 数据表格"
+    for block in blocks:
+        if block["type"] == "text":
+            for line in block["content"].split('\n'):
+                m = re.match(r'^#{1,3}\s+(.+)', line)
+                if m:
+                    title = m.group(1).strip()[:50]
+                    break
+            break
+
+    card = {
+        "schema": "2.0",
+        "config": {
+            "width_mode": "fill",
+            "enable_forward": True,
+        },
+        "header": {
+            "template": "blue",
+            "title": {"content": title, "tag": "plain_text"},
+        },
+        "body": {
+            "elements": elements,
+        },
+    }
+    return json.dumps(card, ensure_ascii=False)
+
+
 def parse_feishu_post_payload(
     payload: Any,
     *,
@@ -1859,16 +2204,29 @@ class FeishuAdapter(BasePlatformAdapter):
                         metadata=metadata,
                     )
                 except Exception as exc:
-                    if msg_type != "post" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
+                    if msg_type == "interactive":
+                        # CardKit card failed (e.g. old client, too many
+                        # elements) — fall back to plain text so the user
+                        # still sees the content.
+                        logger.warning("[Feishu] Interactive card send failed (%s); falling back to text", exc)
+                        response = await self._feishu_send_with_retry(
+                            chat_id=chat_id,
+                            msg_type="text",
+                            payload=json.dumps({"text": chunk}, ensure_ascii=False),
+                            reply_to=reply_to,
+                            metadata=metadata,
+                        )
+                    elif msg_type != "post" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
                         raise
-                    logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
-                    response = await self._feishu_send_with_retry(
-                        chat_id=chat_id,
-                        msg_type="text",
-                        payload=json.dumps({"text": _strip_markdown_to_plain_text(chunk)}, ensure_ascii=False),
-                        reply_to=reply_to,
-                        metadata=metadata,
-                    )
+                    else:
+                        logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
+                        response = await self._feishu_send_with_retry(
+                            chat_id=chat_id,
+                            msg_type="text",
+                            payload=json.dumps({"text": _strip_markdown_to_plain_text(chunk)}, ensure_ascii=False),
+                            reply_to=reply_to,
+                            metadata=metadata,
+                        )
                 if (
                     msg_type == "post"
                     and not self._response_succeeded(response)
@@ -1879,6 +2237,23 @@ class FeishuAdapter(BasePlatformAdapter):
                         chat_id=chat_id,
                         msg_type="text",
                         payload=json.dumps({"text": _strip_markdown_to_plain_text(chunk)}, ensure_ascii=False),
+                        reply_to=reply_to,
+                        metadata=metadata,
+                    )
+                if (
+                    msg_type == "interactive"
+                    and not self._response_succeeded(response)
+                ):
+                    # Card rejected by API (e.g. element limit, schema error)
+                    # — retry as plain text.
+                    logger.warning(
+                        "[Feishu] Interactive card rejected by API (%s); falling back to text",
+                        getattr(response, "msg", "") or "",
+                    )
+                    response = await self._feishu_send_with_retry(
+                        chat_id=chat_id,
+                        msg_type="text",
+                        payload=json.dumps({"text": chunk}, ensure_ascii=False),
                         reply_to=reply_to,
                         metadata=metadata,
                     )
@@ -4468,12 +4843,13 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # Feishu post-type 'md' elements do not render markdown tables; sending
-        # table content as post causes the message to appear blank on the client.
-        # Force plain text for anything that looks like a markdown table.
+        # Feishu post-type 'md' elements do not render markdown tables.
+        # CardKit table component truncates content (hover to view full).
+        # Convert tables to structured markdown lists so ALL content is
+        # visible at a glance — no truncation, no scroll, no hover needed.
         if _MARKDOWN_TABLE_RE.search(content):
-            text_payload = {"text": content}
-            return "text", json.dumps(text_payload, ensure_ascii=False)
+            converted = _convert_table_to_md_list(content)
+            return "post", _build_markdown_post_payload(converted)
         if _MARKDOWN_HINT_RE.search(content):
             return "post", _build_markdown_post_payload(content)
         text_payload = {"text": content}
