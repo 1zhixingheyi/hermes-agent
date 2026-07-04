@@ -13,7 +13,7 @@ from cli_agents.backends.claude_code import ClaudeCodeBackend
 # ── 加固1：binary 查找带 .exe ──────────────────────────────
 def test_find_binary_prefers_claude_over_exe():
     with patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x else None):
-        assert cc._find_claude_binary() == "/usr/bin/claude.exe"
+        assert cc._find_claude_binary() == "/usr/bin/claude"
 
 
 def test_find_binary_fallback_to_local_programs():
