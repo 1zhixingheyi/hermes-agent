@@ -38,7 +38,7 @@ _WINDOWS_CLAUDE_EXE = "/mnt/c/Users/liuyan/AppData/Local/Programs/ClaudeCode/cla
 
 def _find_claude_binary() -> str:
     """WSL interop 必须带 .exe。优先 PATH，回退独立安装器路径。"""
-    path = shutil.which("claude.exe")  # 加固1
+    path = shutil.which("claude") or shutil.which("claude.exe")  # 加固1
     if path:
         return path
     if os.access(_WINDOWS_CLAUDE_EXE, os.X_OK):
