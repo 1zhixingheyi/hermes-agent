@@ -439,6 +439,7 @@ _API_KEY_PROVIDER_AUX_MODELS: Dict[str, str] = _API_KEY_PROVIDER_AUX_MODELS_FALL
 _PROVIDER_VISION_MODELS: Dict[str, str] = {
     "xiaomi": "mimo-v2.5",
     "zai": "glm-5v-turbo",
+    "let5see_0_4": "gpt-5.5",
 }
 
 # Providers whose endpoint does not accept image input, even though the
@@ -3407,9 +3408,29 @@ def _try_main_agent_model_fallback(
         _log_skip_unhealthy(main_provider, task)
         return None, None, ""
 
+    # [USER-PATCH: auxiliary-main-fallback-runtime-20260703] The main-agent
+    # safety-net must inherit the live session endpoint/credential/API mode;
+    # otherwise named/custom or gateway-backed main models fall back with only
+    # provider+model and can 401 against the wrong/default credential surface.
+    runtime_base_url = _RUNTIME_MAIN_BASE_URL or ""
+    runtime_api_key = _RUNTIME_MAIN_API_KEY or ""
+    runtime_api_mode = _RUNTIME_MAIN_API_MODE or ""
+    resolved_provider = main_provider
+    explicit_base_url = runtime_base_url or None
+    explicit_api_key = None
+    if runtime_base_url and (main_provider == "custom" or main_provider.startswith("custom:")):
+        resolved_provider = "custom"
+        explicit_api_key = runtime_api_key or None
+    elif runtime_api_key:
+        explicit_api_key = runtime_api_key
+
     try:
         client, resolved_model = resolve_provider_client(
-            provider=main_provider, model=main_model,
+            provider=resolved_provider,
+            model=main_model,
+            explicit_base_url=explicit_base_url,
+            explicit_api_key=explicit_api_key,
+            api_mode=runtime_api_mode or None,
         )
     except Exception:
         client, resolved_model = None, None

@@ -56,15 +56,20 @@ class Executor:
         max_turns: int | None = None,
         max_budget_usd: float | None = None,
         timeout: int | None = None,
+        conversation_id: str | None = None,
     ) -> SpawnOutput:
-        """同步执行：insert → guard 预检 → spawn → record → trace。返回 SpawnOutput。"""
+        """同步执行：insert → guard 预检 → spawn → record → trace。返回 SpawnOutput。
+
+        [P1-1] 会话恢复：conversation_id 显式优先，否则按 workdir 隐式续上次 session；
+        conversation_id='__new__' 强制开新对话（不查不写）。
+        """
         run_id = f"{self._backend.backend_name}-{uuid.uuid4().hex[:12]}"
         self._repo.insert(
             run_id=run_id, task=task, backend=self._backend.backend_name, workdir=workdir,
         )
 
-        # 红线③：频率护栏事前检查（超窗则不 spawn，省 quota）
-        if not self._guard.check_and_reserve():
+        # 红线③ + [P1-2] 频率护栏预扣：锁内查窗 + 即刻标 running（原子，防并发 race）
+        if not self._guard.check_and_reserve(run_id):
             self._repo.update_status(
                 run_id, "budget_exceeded", error="rate limit (frequency window)",
             )
@@ -72,8 +77,24 @@ class Executor:
                 "run_id": run_id, "backend": self._backend.backend_name,
                 "exit_code": -1, "status": "budget_exceeded",
                 "error": "rate_limited",
+                "workdir": workdir,
+                "conversation_id": conversation_id,
             })
             return SpawnOutput(run_id=run_id, exit_code=-1, error="rate limit (frequency window)")
+
+        # [P1-1] 双键查上次 session：conversation_id 优先 > workdir；'__new__' 强制新对话
+        session_to_pass: str | None = None
+        if conversation_id != "__new__":
+            session_to_pass = self._repo.find_session(
+                backend=self._backend.backend_name,
+                conversation_id=conversation_id,
+                workdir=workdir,
+            )
+
+        # [P0-2] backend Popen 后经 on_pid 即刻补 pid（running 已由 reserve 标记）；
+        # spawn 进行中崩溃留下的孤儿，reaper 启动时能按 pid 精确 kill（红线①+④）。
+        def _on_pid(pid: int) -> None:
+            self._repo.update_status(run_id, "running", pid=pid)
 
         # spawn（backend 内部 Popen + timeout + kill_process_tree）
         t0 = time.monotonic()
@@ -85,6 +106,9 @@ class Executor:
             max_turns=max_turns if max_turns is not None else 20,
             max_budget_usd=max_budget_usd if max_budget_usd is not None else 1.0,
             timeout=timeout or self._default_timeout,
+            session_id=session_to_pass,
+            force_new=(conversation_id == "__new__"),  # [N009: force-new-fix-20260705] __new__ 强制 backend 重建 client
+            on_pid=_on_pid,
         )
         duration_ms = int((time.monotonic() - t0) * 1000)
 
@@ -103,11 +127,26 @@ class Executor:
         )
         self._repo.update_status(run_id, status, error=out.error)
 
+        # [P1-1] 写回本次 session_id，供下次双键恢复（'__new__' 不写回）
+        if conversation_id != "__new__":
+            new_sid = self._extract_session_id(out)
+            if new_sid:
+                self._repo.save_session(
+                    backend=self._backend.backend_name,
+                    session_id=new_sid,
+                    conversation_id=conversation_id,
+                    workdir=workdir,
+                )
+
         self._trace.write({
             "run_id": run_id, "backend": self._backend.backend_name,
             "exit_code": out.exit_code, "status": status,
             "cost_usd": cost, "tokens": tokens,
             "duration_ms": duration_ms, "error": out.error,
+            "workdir": workdir,
+            "conversation_id": conversation_id,
+            "session_id": self._extract_session_id(out),
+            "pid": self._extract_pid(out),
         })
         logger.info(
             "execute done run_id=%s status=%s cost=%s duration_ms=%s",
@@ -151,4 +190,22 @@ class Executor:
         for a in out.artifacts:
             if isinstance(a, dict) and a.get("type") == "cc_debug_log":
                 return a.get("path")
+        return None
+
+    @staticmethod
+    def _extract_session_id(out: SpawnOutput) -> str | None:
+        """[P1-1] 从 artifacts 提取 session_id（取第一个非空）。"""
+        for a in out.artifacts:
+            if isinstance(a, dict):
+                sid = a.get("session_id")
+                if sid:
+                    return sid
+        return None
+
+    @staticmethod
+    def _extract_pid(out: SpawnOutput) -> int | None:
+        """[P2-5] 从 artifacts 提取 pid（subprocess 后端）。"""
+        for a in out.artifacts:
+            if isinstance(a, dict) and a.get("type") == "pid":
+                return a.get("pid")
         return None

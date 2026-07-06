@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -360,6 +361,13 @@ class _ReadWriteLock:
 # running cron job.  See _ReadWriteLock and run_job for the usage contract.
 _terminal_cwd_lock = _ReadWriteLock()
 
+# [USER-PATCH: cron-profile-isolation-20260703]
+# Serializes per-job Hermes profile switching. A profile job temporarily changes
+# the scheduler's effective HERMES_HOME and may reload profile .env values into
+# os.environ; non-profile jobs acquire a read lock so they cannot observe that
+# transient runtime identity.
+_runtime_profile_lock = _ReadWriteLock()
+
 
 def _get_parallel_pool(max_workers: Optional[int]) -> concurrent.futures.ThreadPoolExecutor:
     """Return (or create) the persistent parallel pool."""
@@ -428,6 +436,72 @@ def _get_lock_paths() -> tuple[Path, Path]:
     hermes_home = _get_hermes_home()
     lock_dir = hermes_home / "cron"
     return lock_dir, lock_dir / ".tick.lock"
+
+
+@contextmanager
+def _job_profile_context(job_id: str, profile: Optional[str]):
+    """Temporarily run a cron job under a specific Hermes profile.
+
+    Cron jobs are scheduled by the profile running the scheduler, but an
+    individual job can opt into a different runtime profile. While active, the
+    scheduler override and Hermes' context-local home override both point at the
+    resolved profile directory so config, .env, scripts, skills, and downstream
+    get_hermes_home() callers agree on the same home.
+
+    os.environ is snapshotted/restored because provider/config loading can still
+    materialize profile .env values into the process environment. run_job wraps
+    this context in _runtime_profile_lock so other jobs cannot see the temporary
+    profile state.
+    """
+    raw_profile = str(profile or "").strip()
+    if not raw_profile:
+        yield None
+        return
+
+    global _hermes_home
+    prior_override = _hermes_home
+    env_snapshot = os.environ.copy()
+
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    normalized_profile = normalize_profile_name(raw_profile)
+    try:
+        profile_home = Path(resolve_profile_env(normalized_profile)).resolve()
+    except (FileNotFoundError, ValueError) as exc:
+        logger.warning(
+            "Job '%s': configured profile %r no longer valid (%s) — "
+            "falling back to scheduler default",
+            job_id,
+            raw_profile,
+            exc,
+        )
+        yield None
+        return
+
+    override_token = None
+    try:
+        override_token = set_hermes_home_override(profile_home)
+        _hermes_home = profile_home
+        logger.info(
+            "Job '%s': using Hermes profile '%s' (%s)",
+            job_id,
+            normalized_profile,
+            profile_home,
+        )
+        yield normalized_profile
+    finally:
+        _hermes_home = prior_override
+        if override_token is not None:
+            reset_hermes_home_override(override_token)
+        # Delta-based restore: remove added keys and restore changed keys.
+        # This avoids a brief window where other threads see an empty env.
+        added = set(os.environ.keys()) - set(env_snapshot.keys())
+        for key in added:
+            os.environ.pop(key, None)
+        for key, value in env_snapshot.items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
 
 
 def _resolve_origin(job: dict) -> Optional[dict]:
@@ -2251,6 +2325,30 @@ def _guard_job_credential_exfil(job: dict) -> None:
 
 
 def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
+    """Execute one cron job with per-job profile isolation when configured."""
+    job_id = job["id"]
+    raw_profile = str(job.get("profile") or "").strip()
+    holds_profile_write = bool(raw_profile)
+
+    # [USER-PATCH: cron-profile-isolation-20260703]
+    # Profile jobs mutate the effective Hermes home and may reload profile .env
+    # values into os.environ, so they take the write lock. Ordinary jobs take a
+    # read lock and can still run in parallel with each other.
+    if holds_profile_write:
+        _runtime_profile_lock.acquire_write()
+    else:
+        _runtime_profile_lock.acquire_read()
+    try:
+        with _job_profile_context(job_id, raw_profile):
+            return _run_job_impl(job)
+    finally:
+        if holds_profile_write:
+            _runtime_profile_lock.release_write()
+        else:
+            _runtime_profile_lock.release_read()
+
+
+def _run_job_impl(job: dict) -> tuple[bool, str, str, Optional[str]]:
     """
     Execute a single cron job.
     
@@ -3264,14 +3362,20 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
             body."""
             return run_one_job(job, adapters=adapters, loop=loop, verbose=verbose)
 
-        # Partition due jobs: those with a per-job workdir mutate
-        # os.environ["TERMINAL_CWD"] inside run_job, which is process-global, so
-        # they queue on the single-thread sequential pool to run one at a time.
-        # That alone only keeps workdir jobs from overlapping EACH OTHER;
-        # run_job's _terminal_cwd_lock is what additionally stops a concurrently
-        # firing workdir-less parallel-pool job from observing the override.
-        sequential_jobs = [j for j in due_jobs if (j.get("workdir") or "").strip()]
-        parallel_jobs = [j for j in due_jobs if not (j.get("workdir") or "").strip()]
+        # Partition due jobs: those with a per-job workdir and/or runtime
+        # profile mutate process-global state inside run_job, so they queue on
+        # the single-thread sequential pool to run one at a time. That alone
+        # only keeps such jobs from overlapping EACH OTHER; run_job's runtime
+        # locks additionally stop concurrently-firing parallel-pool jobs from
+        # observing the temporary cwd/profile override.
+        sequential_jobs = [
+            j for j in due_jobs
+            if (j.get("workdir") or "").strip() or (j.get("profile") or "").strip()
+        ]
+        parallel_jobs = [
+            j for j in due_jobs
+            if not ((j.get("workdir") or "").strip() or (j.get("profile") or "").strip())
+        ]
 
         _results: list = []
         _all_futures: list = []
@@ -3300,9 +3404,9 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
 
             return pool.submit(_run_and_release)
 
-        # Sequential pass for env-mutating (workdir) jobs.
+        # Sequential pass for env/context-mutating (workdir/profile) jobs.
         # Queued to a persistent single-thread pool so they run one at a time
-        # WITHOUT blocking the ticker thread — a long workdir job no
+        # WITHOUT blocking the ticker thread — a long workdir/profile job no
         # longer starves the rest of the schedule (same fix as the parallel
         # pass, just serialized).  The in-flight guard prevents a still-running
         # job from being re-queued on the next tick.

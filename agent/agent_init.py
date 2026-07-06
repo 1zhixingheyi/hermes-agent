@@ -1243,12 +1243,40 @@ def init_agent(
             agent._user_profile_enabled = mem_config.get("user_profile_enabled", False)
             agent._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
             if agent._memory_enabled or agent._user_profile_enabled:
-                from tools.memory_tool import MemoryStore
+                # ADR: Dynamic memory limits based on model context window
+                # -------------------------------------------------------
+                # Decision: memory_char_limit is computed once at init_agent()
+                # from the model's context_length, NOT updated on /model switch.
+                # Rationale:
+                #   - Memory is a session-level constant (frozen system prompt
+                #     snapshot pattern); changing it mid-session would require
+                #     rebuilding the snapshot and invalidate the prefix cache.
+                #   - Model switches are typically temporary; the next session
+                #     init will auto-adapt to whatever model is configured.
+                #   - compute_memory_char_limits() is a standalone function in
+                #     memory_tool.py so it can be tested independently.
+                # Formula: clamp(ctx_len × ratio × chars_per_token, floor, ceiling)
+                #   ratio=0.025 (2.5%), chars_per_token=2.75, floor=3000, ceiling=20000
+                # Config: memory_char_limit: auto (dynamic) | <int> (fixed, backward compat)
+                from tools.memory_tool import MemoryStore, compute_memory_char_limits
+                _mem_limit, _user_limit = compute_memory_char_limits(
+                    mem_config=mem_config,
+                    model=agent.model,
+                    base_url=agent.base_url or "",
+                    api_key=getattr(agent, "api_key", ""),
+                    provider=agent.provider or "",
+                )
                 agent._memory_store = MemoryStore(
-                    memory_char_limit=mem_config.get("memory_char_limit", 2200),
-                    user_char_limit=mem_config.get("user_char_limit", 1375),
+                    memory_char_limit=_mem_limit,
+                    user_char_limit=_user_limit,
                 )
                 agent._memory_store.load_from_disk()
+                if not agent.quiet_mode:
+                    _ra().logger.info(
+                        "Memory limits: memory=%d chars, user=%d chars (model=%s, auto=%s)",
+                        _mem_limit, _user_limit, agent.model,
+                        str(mem_config.get("memory_char_limit", "auto")).lower() == "auto",
+                    )
         except Exception:
             pass  # Memory is optional -- don't break agent init
     

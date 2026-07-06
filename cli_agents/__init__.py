@@ -9,4 +9,27 @@
 - 配额防护（频率护栏 + 用量记录）
 - 重启安全（持久化 + 不续跑）
 - 可扩展（backend 抽象，第二期加 codex）
+
+[P2-3] 日志接入：本模块各文件用 logging.getLogger(__name__)（name 形如
+cli_agents.executor），propagate 默认 True，自动传播到 root logger。
+Hermes setup_logging()（hermes_logging.py）给 root 配 agent.log handler
+（catch-all），所以 cli_agents 的日志自动进 ~/.hermes/logs/agent.log，
+grep "execute done"/"cc_agent_tool"/"reap" 即可定位 CC 调用。
+如需单独调级别，调 configure_logging(level=...)。
 """
+
+from __future__ import annotations
+
+import logging
+
+
+def configure_logging(level: int | str | None = None) -> logging.Logger:
+    """[P2-3] 调整 cli_agents logger 树的级别（可选）。
+
+    默认 propagate=True，日志自动进 Hermes agent.log（无需手动配 handler）。
+    传 level（如 logging.DEBUG）可单独放大 cli_agents 日志级别用于调试。
+    """
+    root = logging.getLogger("cli_agents")
+    if level is not None:
+        root.setLevel(level)
+    return root

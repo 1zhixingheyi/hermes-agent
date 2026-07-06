@@ -97,6 +97,14 @@ class TaskRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+                CREATE TABLE IF NOT EXISTS sessions (
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    workdir TEXT NOT NULL DEFAULT '',
+                    backend TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (backend, conversation_id, workdir)
+                );
                 """
             )
 
@@ -134,9 +142,13 @@ class TaskRepository:
     ) -> None:
         sets: list[str] = ["status = ?"]
         args: list[Any] = [status]
-        if status == "running" and pid is not None:
-            sets += ["pid = ?", "started_at = ?"]
-            args += [pid, _now_iso()]
+        if status == "running":
+            # [P0-2] running 必记 started_at；pid 可选（backend Popen 后经 on_pid 补）
+            sets.append("started_at = ?")
+            args.append(_now_iso())
+            if pid is not None:
+                sets.append("pid = ?")
+                args.append(pid)
         if status in _TERMINAL:
             sets.append("finished_at = ?")
             args.append(_now_iso())
@@ -184,6 +196,42 @@ class TaskRepository:
         with self._conn() as c:
             row = c.execute(sql, (since,)).fetchone()
         return float(row[0]) if row else 0.0
+
+    def find_session(self, *, backend: str, conversation_id: str | None = None,
+                     workdir: str | None = None) -> str | None:
+        """[P1-1] 双键查上次 session_id：conversation_id 优先，否则 workdir。"""
+        with self._conn() as c:
+            if conversation_id:
+                row = c.execute(
+                    "SELECT session_id FROM sessions WHERE backend=? AND conversation_id=? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (backend, conversation_id),
+                ).fetchone()
+                if row:
+                    return row[0]
+            if workdir:
+                row = c.execute(
+                    "SELECT session_id FROM sessions WHERE backend=? AND workdir=? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (backend, workdir),
+                ).fetchone()
+                if row:
+                    return row[0]
+        return None
+
+    def save_session(self, *, backend: str, session_id: str,
+                     conversation_id: str | None = None, workdir: str | None = None) -> None:
+        """[P1-1] 写回 session 映射（UPSERT）。空键归一为 '' 避免 NULL 主键歧义。"""
+        cid = conversation_id or ""
+        wd = workdir or ""
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO sessions(conversation_id, workdir, backend, session_id, updated_at) "
+                "VALUES(?, ?, ?, ?, ?) "
+                "ON CONFLICT(backend, conversation_id, workdir) DO UPDATE SET "
+                "session_id=excluded.session_id, updated_at=excluded.updated_at",
+                (cid, wd, backend, session_id, _now_iso()),
+            )
 
 
 def _row_to_record(row: sqlite3.Row) -> TaskRecord:

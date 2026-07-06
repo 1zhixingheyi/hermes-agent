@@ -2435,6 +2435,206 @@ class TestTryMainAgentModelFallback:
         assert model == "anthropic/claude-sonnet-4"
         assert label == "main-agent(openrouter)"
 
+    def test_passes_runtime_endpoint_credentials_and_api_mode(self):
+        """Main-agent fallback must reuse the live runtime URL/key/mode."""
+        from agent.auxiliary_client import (
+            _try_main_agent_model_fallback,
+            clear_runtime_main,
+            set_runtime_main,
+        )
+
+        fake_client = MagicMock()
+        live_base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+        clear_runtime_main()
+        try:
+            set_runtime_main(
+                "zai",
+                "glm-5.2",
+                base_url=live_base_url,
+                api_key="runtime-key",
+                api_mode="anthropic_messages",
+            )
+            with patch("agent.auxiliary_client._is_provider_unhealthy", return_value=False), \
+                 patch("agent.auxiliary_client.resolve_provider_client",
+                       return_value=(fake_client, "glm-5.2")) as mock_resolve:
+                client, model, label = _try_main_agent_model_fallback(
+                    "glm", task="compression", reason="auth error")
+        finally:
+            clear_runtime_main()
+
+        assert client is fake_client
+        assert model == "glm-5.2"
+        assert label == "main-agent(zai)"
+        mock_resolve.assert_called_once_with(
+            provider="zai",
+            model="glm-5.2",
+            explicit_base_url=live_base_url,
+            explicit_api_key="runtime-key",
+            api_mode="anthropic_messages",
+        )
+
+    def test_runtime_custom_provider_uses_custom_endpoint_credentials(self):
+        """custom:* runtime providers fall back through the direct custom route."""
+        from agent.auxiliary_client import (
+            _try_main_agent_model_fallback,
+            clear_runtime_main,
+            set_runtime_main,
+        )
+
+        fake_client = MagicMock()
+        live_base_url = "https://router.example.com/v1"
+        clear_runtime_main()
+        try:
+            set_runtime_main(
+                "custom:team-router",
+                "team-model",
+                base_url=live_base_url,
+                api_key="team-key",
+                api_mode="chat_completions",
+            )
+            with patch("agent.auxiliary_client._is_provider_unhealthy", return_value=False), \
+                 patch("agent.auxiliary_client.resolve_provider_client",
+                       return_value=(fake_client, "team-model")) as mock_resolve:
+                client, model, label = _try_main_agent_model_fallback(
+                    "glm", task="session_search")
+        finally:
+            clear_runtime_main()
+
+        assert client is fake_client
+        assert model == "team-model"
+        assert label == "main-agent(custom:team-router)"
+        mock_resolve.assert_called_once_with(
+            provider="custom",
+            model="team-model",
+            explicit_base_url=live_base_url,
+            explicit_api_key="team-key",
+            api_mode="chat_completions",
+        )
+
+    def test_call_llm_main_agent_fallback_reuses_runtime_credentials(self):
+        """End-to-end fallback branch: primary failure → main-agent safety net."""
+        from agent.auxiliary_client import clear_runtime_main, set_runtime_main
+
+        class _PaymentErr(Exception):
+            status_code = 402
+
+        primary_client = MagicMock()
+        primary_client.chat.completions.create.side_effect = _PaymentErr("Payment Required")
+
+        main_client = MagicMock()
+        main_client.base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+        main_client.chat.completions.create.return_value = MagicMock(choices=[
+            MagicMock(message=MagicMock(content="from runtime main"))
+        ])
+
+        live_base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+        clear_runtime_main()
+        try:
+            set_runtime_main(
+                "zai",
+                "glm-5.2",
+                base_url=live_base_url,
+                api_key="runtime-key",
+                api_mode="anthropic_messages",
+            )
+            with patch(
+                "agent.auxiliary_client._get_cached_client",
+                return_value=(primary_client, "openrouter-bad-model"),
+            ), patch(
+                "agent.auxiliary_client._resolve_task_provider_model",
+                return_value=("openrouter", "openrouter-bad-model", None, None, None),
+            ), patch(
+                "agent.auxiliary_client._try_configured_fallback_chain",
+                return_value=(None, None, ""),
+            ), patch(
+                "agent.auxiliary_client._is_provider_unhealthy",
+                return_value=False,
+            ), patch(
+                "agent.auxiliary_client.resolve_provider_client",
+                return_value=(main_client, "glm-5.2"),
+            ) as mock_resolve:
+                result = call_llm(
+                    task="compression",
+                    messages=[{"role": "user", "content": "hello"}],
+                )
+        finally:
+            clear_runtime_main()
+
+        assert result.choices[0].message.content == "from runtime main"
+        assert main_client.chat.completions.create.called
+        mock_resolve.assert_called_once_with(
+            provider="zai",
+            model="glm-5.2",
+            explicit_base_url=live_base_url,
+            explicit_api_key="runtime-key",
+            api_mode="anthropic_messages",
+        )
+
+    @pytest.mark.asyncio
+    async def test_async_call_llm_main_agent_fallback_reuses_runtime_credentials(self):
+        """Async fallback branch also reuses the live runtime URL/key/mode."""
+        from agent.auxiliary_client import clear_runtime_main, set_runtime_main
+
+        class _PaymentErr(Exception):
+            status_code = 402
+
+        primary_client = MagicMock()
+        primary_client.chat.completions.create = AsyncMock(side_effect=_PaymentErr("Payment Required"))
+
+        main_client = MagicMock()
+        async_main_client = MagicMock()
+        async_main_client.chat.completions.create = AsyncMock(return_value=MagicMock(choices=[
+            MagicMock(message=MagicMock(content="from async runtime main"))
+        ]))
+
+        live_base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+        clear_runtime_main()
+        try:
+            set_runtime_main(
+                "zai",
+                "glm-5.2",
+                base_url=live_base_url,
+                api_key="runtime-key",
+                api_mode="anthropic_messages",
+            )
+            with patch(
+                "agent.auxiliary_client._get_cached_client",
+                return_value=(primary_client, "openrouter-bad-model"),
+            ), patch(
+                "agent.auxiliary_client._resolve_task_provider_model",
+                return_value=("openrouter", "openrouter-bad-model", None, None, None),
+            ), patch(
+                "agent.auxiliary_client._try_configured_fallback_chain",
+                return_value=(None, None, ""),
+            ), patch(
+                "agent.auxiliary_client._is_provider_unhealthy",
+                return_value=False,
+            ), patch(
+                "agent.auxiliary_client.resolve_provider_client",
+                return_value=(main_client, "glm-5.2"),
+            ) as mock_resolve, patch(
+                "agent.auxiliary_client._to_async_client",
+                return_value=(async_main_client, "glm-5.2"),
+            ) as mock_to_async:
+                result = await async_call_llm(
+                    task="compression",
+                    messages=[{"role": "user", "content": "hello"}],
+                )
+        finally:
+            clear_runtime_main()
+
+        assert result.choices[0].message.content == "from async runtime main"
+        mock_resolve.assert_called_once_with(
+            provider="zai",
+            model="glm-5.2",
+            explicit_base_url=live_base_url,
+            explicit_api_key="runtime-key",
+            api_mode="anthropic_messages",
+        )
+        mock_to_async.assert_called_once_with(
+            main_client, "glm-5.2", is_vision=False,
+        )
+
     def test_skips_when_main_provider_is_unhealthy(self):
         from agent.auxiliary_client import _try_main_agent_model_fallback
         with patch("agent.auxiliary_client._read_main_provider", return_value="openrouter"), \

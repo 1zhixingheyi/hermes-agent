@@ -60,3 +60,45 @@ def test_invalid_yaml_falls_back_to_defaults():
         cfg = load_cli_agents_config(_write(d, ": : : not valid yaml : :"))
         assert isinstance(cfg, CliAgentsConfig)
         assert cfg.max_calls_per_hour == 60
+
+
+# ── P2-1: 多后端 config ──────────────────────────────────
+def test_default_backend_and_sdk_defaults():
+    with tempfile.TemporaryDirectory() as d:
+        cfg = load_cli_agents_config(os.path.join(d, "nope.yaml"))
+        assert cfg.default_backend == "claude_code"
+        assert cfg.sdk_model == "glm-5.2"
+        assert cfg.sdk_default_allowed_tools == ["Read", "Grep", "Glob", "Edit", "Write"]
+        assert cfg.sdk_default_max_budget_usd == 1.0
+
+
+def test_loads_default_backend_and_sdk_section():
+    yaml_content = """
+cli_agents:
+  default_backend: claude_sdk
+  backends:
+    claude_sdk:
+      model: glm-5.2
+      default_allowed_tools: [Read, Edit]
+      default_max_turns: 10
+      default_max_budget_usd: 0.5
+"""
+    with tempfile.TemporaryDirectory() as d:
+        cfg = load_cli_agents_config(_write(d, yaml_content))
+        assert cfg.default_backend == "claude_sdk"
+        assert cfg.sdk_default_allowed_tools == ["Read", "Edit"]
+        assert cfg.sdk_default_max_turns == 10
+        assert cfg.sdk_default_max_budget_usd == 0.5
+
+
+# ── P2-3: 日志接入 ───────────────────────────────────────
+def test_configure_logging_sets_level():
+    """configure_logging 可调 cli_agents logger 树级别（默认 propagate 进 agent.log）。"""
+    import logging
+    from cli_agents import configure_logging
+    original = logging.getLogger("cli_agents").level
+    try:
+        log = configure_logging(level=logging.DEBUG)
+        assert log.level == logging.DEBUG
+    finally:
+        configure_logging(level=original)  # 恢复，避免污染其他测试

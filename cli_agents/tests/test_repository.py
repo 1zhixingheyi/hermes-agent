@@ -85,3 +85,36 @@ def test_window_sum_unsupported_field_raises():
 
     with pytest.raises(ValueError):
         repo.window_sum(field="pid", since="1970-01-01 00:00:00")
+
+
+# ── P1-1: session 双键恢复 ───────────────────────────────
+def test_save_and_find_session_by_conversation_id():
+    repo = _new_repo()
+    repo.save_session(backend="cc", session_id="s1", conversation_id="conv-1")
+    assert repo.find_session(backend="cc", conversation_id="conv-1") == "s1"
+
+
+def test_find_session_by_workdir():
+    repo = _new_repo()
+    repo.save_session(backend="cc", session_id="s2", workdir="/tmp/proj")
+    assert repo.find_session(backend="cc", workdir="/tmp/proj") == "s2"
+
+
+def test_find_session_conversation_id_takes_priority():
+    repo = _new_repo()
+    repo.save_session(backend="cc", session_id="by-wd", workdir="/p")
+    repo.save_session(backend="cc", session_id="by-conv", conversation_id="c1", workdir="/p")
+    assert repo.find_session(backend="cc", conversation_id="c1", workdir="/p") == "by-conv"
+
+
+def test_save_session_upserts():
+    repo = _new_repo()
+    repo.save_session(backend="cc", session_id="old", conversation_id="c1")
+    repo.save_session(backend="cc", session_id="new", conversation_id="c1")
+    assert repo.find_session(backend="cc", conversation_id="c1") == "new"
+
+
+def test_find_session_returns_none_when_no_match():
+    repo = _new_repo()
+    assert repo.find_session(backend="cc", conversation_id="x") is None
+    assert repo.find_session(backend="cc", workdir="/y") is None

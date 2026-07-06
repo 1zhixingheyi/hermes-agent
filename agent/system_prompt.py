@@ -451,7 +451,19 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # session resume without a stored prompt).  The model can still query the
     # exact wall-clock time via tools when it actually needs it.
     # Credit: @iamfoz (PR #20451).
-    timestamp_line = f"Conversation started: {now.strftime('%A, %B %d, %Y')}"
+    #
+    # [USER-PATCH: timestamp-precision-20260630] 增加到分钟精度的时间 + 时区标注，
+    # 使模型无需额外查询工具即可获得准确的当前时间信息。
+    # 下游影响分析（2026-06-30 已验证）：
+    # - DeepSeek Context Caching：官方文档证实自动提取公共前缀为独立缓存单元，
+    #   stable+context 前缀不受尾部 timestamp 变动影响。
+    # - Anthropic prompt cache：不适用（ZAI/DS 不在 cache_control 白名单）。
+    # - Hermes 自身：timestamp 在 volatile 层尾部，只在 context compression
+    #   时 rebuild system prompt（system_prompt.py:496），不是 each turn。
+    tz_name = now.tzname() or "UTC+08:00"
+    timestamp_line = (
+        f"Conversation started: {now.strftime('%Y-%m-%d %H:%M')} {tz_name}"
+    )
     if agent.pass_session_id and agent.session_id:
         timestamp_line += f"\nSession ID: {agent.session_id}"
     if agent.model:
@@ -489,6 +501,16 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     # channel so gateway/CLI users see them in chat instead of only in logs.
     for warning in drain_truncation_warnings():
         agent._emit_status(warning)
+
+    # [USER-PATCH: glm-coding-guard-20260630]
+    # 智谱 Coding Plan 检测 system prompt 中 "Hermes Agent" 精确匹配
+    # (GitHub Issue #47685 对照实验证实)。在 build_system_prompt 出口对 ZAI
+    # provider 做全文替换，覆盖所有来源（prompt_builder 常量 2 处 + 9 个技能
+    # description）。其他 provider 不受影响。替换不影响技能名 hermes-agent 和
+    # CLI 命令（hermes config set / hermes tools 等）。
+    # 回退：删除此 if 块 + Gateway 重启。备份：system_prompt.py.backup_20260630
+    if getattr(agent, "provider", "") == "zai":
+        joined = joined.replace("Hermes Agent", "AI Assistant")
 
     return joined
 

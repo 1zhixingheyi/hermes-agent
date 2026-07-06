@@ -1,12 +1,17 @@
 """Claude Code 执行后端 — 通过 subprocess Popen + Print Mode JSON 调用 Claude Code。
 
-搬运自 plugins/hermes-multi-agent/src/backends/claude_code.py + 加固（spec §7）：
-1. _find_claude_binary 带 .exe 后缀（WSL interop 必需）
-2. 删 CLAUDE_CONFIG_DIR 注入（CC 自动找 Windows .claude）
+[USER-PATCH: cc-wsl-migration-20260704]
+CC 现在跑在 WSL 原生环境（npm 全局安装），不再通过 Windows interop 调用。
+配置在 WSL 本地 ~/.claude/settings.json（智谱 BYOK + bypassPermissions + xhigh）。
+支持持久化对话：spawn(session_id=xxx) → CC --resume 恢复之前会话的完整上下文。
+
+历史加固（spec §7）：
+1. _find_claude_binary 优先 PATH（WSL 原生 claude）
+2. 不注入 CLAUDE_CONFIG_DIR（CC 读 WSL 本地 ~/.claude/）
 3. _build_command 不传 --model（BigModel 只认 glm-5.2）
 4. stdin=DEVNULL（避免 CC 等 stdin 3s）
 5. Popen（非 subprocess.run）—— 拿 pid 存 repo 供 reaper 收孤儿 + 超时用
-   kill_process_tree(taskkill /T /F) 杀整树（红线①）
+   kill_process_tree 杀整树（红线①）
 
 安全约束（硬编码）：禁 Bash(*)、强制 --output-format json、--permission-mode default。
 """
@@ -21,7 +26,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cli_agents._json import safe_json_parse
 from cli_agents.base import BackendBase, SpawnOutput
@@ -37,8 +42,10 @@ _WINDOWS_CLAUDE_EXE = "/mnt/c/Users/liuyan/AppData/Local/Programs/ClaudeCode/cla
 
 
 def _find_claude_binary() -> str:
-    """WSL interop 必须带 .exe。优先 PATH，回退独立安装器路径。"""
-    path = shutil.which("claude") or shutil.which("claude.exe")  # 加固1
+    """[USER-PATCH: cc-wsl-migration-20260704] CC 现在是 WSL 原生安装（npm 全局）。
+    优先 PATH 里的 claude（WSL 原生），回退旧 Windows 安装器路径（备胎场景）。
+    """
+    path = shutil.which("claude") or shutil.which("claude.exe")
     if path:
         return path
     if os.access(_WINDOWS_CLAUDE_EXE, os.X_OK):
@@ -51,6 +58,11 @@ class ClaudeCodeBackend(BackendBase):
 
     每次 spawn() 启动独立 CC 进程。pid 写入 SpawnOutput.artifacts[0]
     （type=pid），供 executor 存 repo、reaper 收孤儿。
+
+    [USER-PATCH: cc-session-resume-20260704] 持久化对话：
+    spawn(session_id=xxx) 会加 --resume，让 CC 恢复之前会话的完整上下文。
+    首次调用不传 session_id → CC 创建新会话 → 返回的 artifacts 里有 session_id。
+    后续调用传入该 session_id → CC --resume 恢复 → 跨调用保持对话连续性。
     """
 
     def __init__(
@@ -85,6 +97,9 @@ class ClaudeCodeBackend(BackendBase):
         timeout: int = 300,
         context: dict[str, Any] | None = None,
         verbose: bool = False,
+        session_id: str | None = None,  # [USER-PATCH: cc-session-resume-20260704]
+        force_new: bool = False,  # [N009: force-new-fix-20260705] subprocess 每次 spawn 新进程，天然新对话，忽略
+        on_pid: Callable[[int], None] | None = None,  # [P0-2] Popen 后回调，executor 即刻存 pid
     ) -> SpawnOutput:
         if run_id is None:
             run_id = f"cc-{uuid.uuid4().hex[:12]}"
@@ -102,6 +117,7 @@ class ClaudeCodeBackend(BackendBase):
             max_budget_usd=max_budget_usd if max_budget_usd is not None else self._default_max_budget_usd,
             verbose=verbose,
             debug_file=str(debug_log),
+            session_id=session_id,
         )
         logger.info("spawn claude_code run_id=%s workdir=%s tools=%s", run_id, workdir, normalized_tools)
         logger.debug("claude command: %s", " ".join(shlex.quote(a) for a in cmd)[:500])
@@ -109,7 +125,8 @@ class ClaudeCodeBackend(BackendBase):
         env = os.environ.copy()
         env.setdefault("HTTP_PROXY", os.environ.get("HTTP_PROXY", ""))
         env.setdefault("HTTPS_PROXY", os.environ.get("HTTPS_PROXY", ""))
-        # 加固2：不注入 CLAUDE_CONFIG_DIR —— CC 是 Windows 进程，自动读 Windows .claude
+        # [USER-PATCH: cc-wsl-migration-20260704] CC 现在跑在 WSL 原生环境（非 Windows interop）
+        # 不再需要 CLAUDE_CONFIG_DIR 桥接——CC 自动读 WSL 本地 ~/.claude/settings.json
 
         try:
             proc = subprocess.Popen(  # 加固5：Popen 拿 pid
@@ -122,6 +139,7 @@ class ClaudeCodeBackend(BackendBase):
                 cwd=workdir or os.getcwd(),
                 env=env,
                 stdin=subprocess.DEVNULL,  # 加固4
+                start_new_session=True,  # [P0-1] POSIX 下拿独立进程组，供 kill_process_tree 的 os.killpg 杀整树（Windows 下忽略）
             )
         except FileNotFoundError:
             return SpawnOutput(
@@ -130,6 +148,8 @@ class ClaudeCodeBackend(BackendBase):
                 error=f"claude CLI not found at '{self._claude_path}'. 请确认 Claude Code 已安装。",
             )
 
+        if on_pid is not None:  # [P0-2] Popen 后、communicate 前回调，pid 即刻入库供 reaper 扫孤儿
+            on_pid(proc.pid)
         pid_artifact = {"type": "pid", "pid": proc.pid, "backend": "claude_code"}
 
         try:
@@ -179,6 +199,7 @@ class ClaudeCodeBackend(BackendBase):
         max_budget_usd: float = 1.0,
         verbose: bool = False,
         debug_file: str | None = None,
+        session_id: str | None = None,  # [USER-PATCH: cc-session-resume-20260704]
     ) -> list[str]:
         cmd = [
             self._claude_path, "-p", task,
@@ -186,13 +207,16 @@ class ClaudeCodeBackend(BackendBase):
             "--max-turns", str(max_turns),
             "--max-budget-usd", str(max_budget_usd),
         ]
+        # [USER-PATCH: cc-session-resume-20260704] 持久化对话：传 session_id 时加 --resume
+        if session_id:
+            cmd.extend(["--resume", session_id])
         if verbose:
             cmd.append("--verbose")
         if debug_file:
             cmd.extend(["--debug-file", debug_file])
         if allowed_tools:
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
-        # 加固3：不传 --model
+        # 加固3：不传 --model（BigModel 只认 glm-5.2，由 settings.json 配置）
         cmd.extend(["--permission-mode", "default"])
         return cmd
 

@@ -2566,6 +2566,270 @@ class GatewaySlashCommandsMixin:
             )
         return t("gateway.rollback.restore_failed", error=result["error"])
 
+    async def _handle_ralph_command(self, event: MessageEvent) -> str:
+        """Handle /ralph — start or manage RalphLoop batch task orchestration.
+
+        Usage:
+            /ralph start <prd-path>     Start a RalphLoop from a PRD markdown file
+            /ralph status               Show current RalphLoop run status
+            /ralph stop                 Stop the current RalphLoop run
+
+        The PRD file is a markdown document with ## task-NN sections.
+        Each section becomes a TaskDef in the RalphLoop PRD.
+
+        [USER-PATCH: ralph-slash-command-20260703]
+        """
+        args = event.get_command_args().strip()
+        if not args:
+            return (
+                "🔄 **RalphLoop 批量任务编排**\n\n"
+                "用法:\n"
+                "  `/ralph start <prd-path>`  — 从 PRD 文件启动 Loop\n"
+                "  `/ralph status`             — 查看当前运行状态\n"
+                "  `/ralph stop`               — 停止当前运行\n\n"
+                "PRD 文件格式: Markdown，含 ## task-NN 标题和描述。\n"
+                "示例: `/ralph start ~/.hermes/agent_harness/runs/decision-tracker-deploy/prd.md`"
+            )
+
+        parts = args.split(None, 1)
+        verb = parts[0].lower()
+
+        if verb == "status":
+            # 检查是否有活跃的 RalphLoop run
+            import json
+            from pathlib import Path
+            runs_dir = Path.home() / ".hermes" / "agent_harness" / "runs"
+            if not runs_dir.exists():
+                return "📭 没有找到任何 RalphLoop 运行记录。"
+
+            # 找最近的 run
+            run_dirs = sorted(runs_dir.iterdir(), key=lambda p: p.name, reverse=True)
+            for run_dir in run_dirs:
+                progress_file = run_dir / "progress.json"
+                if progress_file.exists():
+                    progress = json.loads(progress_file.read_text())
+                    tasks = progress.get("tasks", {})
+                    completed = sum(1 for t in tasks.values() if t.get("status") == "completed")
+                    failed = sum(1 for t in tasks.values() if t.get("status") == "failed")
+                    running = sum(1 for t in tasks.values() if t.get("status") == "running")
+                    total = progress.get("total_planned", len(tasks))
+                    return (
+                        f"📊 **{run_dir.name}** 状态:\n"
+                        f"  总任务: {total}\n"
+                        f"  ✅ 完成: {completed}\n"
+                        f"  ❌ 失败: {failed}\n"
+                        f"  🔄 运行中: {running}\n"
+                        f"  ⏭️ 跳过: {total - completed - failed - running}"
+                    )
+            return "📭 没有找到包含进度文件的运行记录。"
+
+        if verb == "stop":
+            # 通过设置 abort 文件来通知运行中的 Loop 停止
+            from pathlib import Path
+            stop_file = Path.home() / ".hermes" / "agent_harness" / "runs" / ".stop_signal"
+            stop_file.touch()
+            return "🛑 已发送停止信号。当前任务完成后 Loop 将停止（不会中断正在执行的任务）。"
+
+        if verb == "start":
+            if len(parts) < 2:
+                return "❌ 用法: `/ralph start <prd-path>` — 需要指定 PRD 文件路径"
+
+            prd_path_str = parts[1].strip()
+            from pathlib import Path
+            prd_path = Path(prd_path_str).expanduser()
+
+            if not prd_path.exists():
+                return f"❌ PRD 文件不存在: {prd_path}"
+
+            # 在后台线程中启动 RalphLoop
+            import asyncio
+            import os
+            import sys
+            from datetime import datetime
+
+            task_id = f"ralph_{datetime.now().strftime('%H%M%S')}_{os.urandom(3).hex()}"
+            event_message_id = self._reply_anchor_for_event(event)
+            source = event.source
+
+            _task = asyncio.create_task(
+                self._run_ralph_loop(
+                    str(prd_path),
+                    source,
+                    task_id,
+                    event_message_id=event_message_id,
+                )
+            )
+            self._background_tasks.add(_task)
+            _task.add_done_callback(self._background_tasks.discard)
+
+            return f"🔄 RalphLoop 已启动 (task_id={task_id})\n📄 PRD: {prd_path}\n\n使用 `/ralph status` 查看进度。"
+
+        return f"❌ 未知子命令: {verb}\n用法: `/ralph start <prd-path> | status | stop`"
+
+    async def _run_ralph_loop(
+        self,
+        prd_path: str,
+        source: str,
+        task_id: str,
+        event_message_id: str | None = None,
+    ) -> None:
+        """Execute RalphLoop in a background thread and notify on completion.
+
+        [USER-PATCH: ralph-slash-command-20260703]
+        """
+        import asyncio
+        import json
+        import logging
+        import os
+        import sys
+        import subprocess
+        from pathlib import Path
+
+        logger = logging.getLogger(__name__)
+
+        # 构建 workdir
+        runs_dir = Path.home() / ".hermes" / "agent_harness" / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        workdir = runs_dir / f"ralph-run-{task_id}"
+        workdir.mkdir(parents=True, exist_ok=True)
+
+        # 构建并执行 RalphLoop 的 Python 脚本
+        # 用 subprocess 隔离，避免 gateway 主线程被阻塞
+        runner_script = workdir / "run.py"
+        runner_script.write_text(f'''
+import sys, os, json, re
+from pathlib import Path
+
+# 路径初始化
+sys.path.insert(0, str(Path.home() / ".hermes"))
+
+# 加载环境变量
+env_path = Path.home() / ".hermes" / ".env"
+if env_path.exists():
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip(\'"\'))
+
+# 读 PRD markdown 并解析任务
+prd_text = Path("{prd_path}").read_text(encoding="utf-8")
+
+# 解析 ### task-NN 标题段
+task_pattern = re.compile(r"^###\\s+(task-\\d+):\\s*(.+)$", re.MULTILINE)
+tasks = []
+for match in task_pattern.finditer(prd_text):
+    task_id = match.group(1)
+    title = match.group(2).strip()
+    # 提取该任务的内容（到下一个 ### 或文件末尾）
+    start = match.end()
+    next_match = task_pattern.search(prd_text, start)
+    end = next_match.start() if next_match else len(prd_text)
+    content = prd_text[start:end].strip()
+    tasks.append({{"id": task_id, "title": title, "content": content}})
+
+if not tasks:
+    print(json.dumps({{"error": "No tasks found in PRD"}}))
+    sys.exit(1)
+
+# 导入 agent_harness
+try:
+    from agent_harness.orchestration import PRD, RalphLoop, TaskDef
+    from agent_harness.orchestration.hermes_tool_adapter import get_research_tools
+except ImportError as e:
+    print(json.dumps({{"error": f"Import failed: {{e}}"}}))
+    sys.exit(1)
+
+# 从 PRD markdown 提取系统提示（## 系统约束 之前的内容）
+sys_prompt_end = prd_text.find("## 任务列表")
+if sys_prompt_end == -1:
+    sys_prompt_end = prd_text.find("### task-")
+system_prompt = prd_text[:sys_prompt_end].strip() if sys_prompt_end > 0 else "你是自主任务执行 Agent。"
+
+# 获取工具
+tools, executor = get_research_tools()
+
+# 构建 PRD
+prd_tasks = [
+    TaskDef(
+        id=t["id"],
+        description=t["content"],
+        max_turns=12,
+        token_budget=80000,
+    )
+    for t in tasks
+]
+
+prd = PRD(
+    system_prompt=system_prompt,
+    tasks=prd_tasks,
+    tools=tools,
+    tool_executor=executor,
+    max_turns=12,
+    token_budget=80000,
+    per_night_budget=240000,
+    stop_on_failure=False,
+    per_task_timeout=480,
+)
+
+# 执行
+loop = RalphLoop(workdir="{workdir}")
+result = loop.run(prd)
+
+# 输出结果摘要
+summary = {{
+    "total": result.total,
+    "completed": result.completed,
+    "failed": result.failed,
+    "skipped": result.skipped,
+    "total_tokens": result.total_tokens,
+    "task_results": result.task_results,
+}}
+print(json.dumps(summary, ensure_ascii=False, indent=2))
+''', encoding="utf-8")
+
+        try:
+            # 在 subprocess 中执行（完全隔离）
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(runner_script),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=os.environ.copy(),
+            )
+            stdout, stderr = await proc.communicate()
+
+            output = stdout.decode("utf-8", errors="replace") if stdout else ""
+            error = stderr.decode("utf-8", errors="replace") if stderr else ""
+
+            # 解析结果
+            try:
+                result = json.loads(output.strip().split("\n")[-1])
+            except (json.JSONDecodeError, IndexError):
+                result = {"raw_output": output[:500], "error": error[:500]}
+
+            completed = result.get("completed", 0)
+            failed = result.get("failed", 0)
+            total = result.get("total", 0)
+            tokens = result.get("total_tokens", 0)
+
+            message = (
+                f"✅ **RalphLoop 完成** ({task_id})\n"
+                f"📊 结果: {completed}/{total} 完成"
+                + (f", {failed} 失败" if failed else "")
+                + f"\n💰 Tokens: {tokens:,}\n"
+                f"📁 Workdir: {workdir}"
+            )
+
+        except Exception as e:
+            logger.error("RalphLoop execution failed: %s", e)
+            message = f"❌ RalphLoop 执行失败 ({task_id}): {e}"
+
+        # 发送结果到聊天
+        try:
+            await self._send_message_to_source(source, message, reply_to=event_message_id)
+        except Exception as e:
+            logger.error("Failed to send RalphLoop result: %s", e)
+
     async def _handle_background_command(self, event: MessageEvent) -> str:
         """Handle /background <prompt> — run a prompt in a separate background session.
 

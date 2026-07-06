@@ -474,7 +474,8 @@ def _is_curator_managed_record(record: Any) -> bool:
     """Return True when a usage record opts a skill into curator management."""
     if not isinstance(record, dict):
         return False
-    return record.get("created_by") == "agent" or record.get("agent_created") is True
+    cb = record.get("created_by")
+    return cb in ("agent", "background_review") or record.get("agent_created") is True
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +484,7 @@ def _is_curator_managed_record(record: Any) -> bool:
 
 def _empty_record() -> Dict[str, Any]:
     return {
-        "created_by": None,
+        "created_by": "foreground",
         "use_count": 0,
         "view_count": 0,
         "last_used_at": None,
@@ -650,7 +651,7 @@ def mark_agent_created(skill_name: str) -> None:
     but only this explicit marker makes it eligible for automatic curation.
     """
     def _apply(rec: Dict[str, Any]) -> None:
-        rec["created_by"] = "agent"
+        rec["created_by"] = "background_review"
     _mutate(skill_name, _apply, require_curation_eligible=True)
 
 

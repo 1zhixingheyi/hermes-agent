@@ -89,3 +89,168 @@ def test_execute_passes_timeout_to_backend():
     ex.execute("hi", timeout=42)
     kw = backend.spawn.call_args.kwargs
     assert kw["timeout"] == 42
+
+
+# ── P0-2: pid 经 on_pid 入库 + running 状态 ────────────────
+def test_execute_records_pid_via_on_pid():
+    """backend Popen 后经 on_pid 回调，executor 即刻把 pid 存 repo（供 reaper 扫孤儿）。"""
+    ex, repo, _, backend = _make()
+
+    def _spawn_with_pid(task, *, run_id, on_pid=None, **kw):
+        if on_pid is not None:
+            on_pid(7777)
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="OK",
+                           artifacts=[{"type": "pid", "pid": 7777}])
+
+    backend.spawn.side_effect = _spawn_with_pid
+    ex.execute("hi")
+    rec = repo.list(limit=1)[0]
+    assert rec.status == "done"
+    assert rec.pid == 7777
+    assert rec.started_at is not None
+
+
+def test_execute_passes_on_pid_to_backend():
+    """executor 把 on_pid 回调传给 backend（subprocess 后端 Popen 后会调）。"""
+    ex, _, _, backend = _make()
+    ex.execute("hi")
+    assert "on_pid" in backend.spawn.call_args.kwargs
+
+
+# ── P1-1: session 双键恢复 ───────────────────────────────
+def test_execute_resumes_session_by_conversation_id():
+    """同 conversation_id 第二次 execute，把上次 session_id 传给 spawn（resume）。"""
+    ex, repo, _, backend = _make()
+
+    def _spawn1(task, *, run_id, **kw):
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="ok",
+                           artifacts=[{"type": "cc_raw_json", "session_id": "s1"}])
+    backend.spawn.side_effect = _spawn1
+    ex.execute("t1", conversation_id="conv-1")
+    assert repo.find_session(backend="claude_code", conversation_id="conv-1") == "s1"
+
+    captured = {}
+
+    def _spawn2(task, *, run_id, **kw):
+        captured["session_id"] = kw.get("session_id")
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="ok2",
+                           artifacts=[{"type": "cc_raw_json", "session_id": "s1"}])
+    backend.spawn.side_effect = _spawn2
+    ex.execute("t2", conversation_id="conv-1")
+    assert captured["session_id"] == "s1"  # 续上了
+
+
+def test_execute_new_marker_skips_resume_and_save():
+    """conversation_id='__new__' 不查不写，spawn 传 session_id=None。"""
+    ex, repo, _, backend = _make()
+    repo.save_session(backend="claude_code", session_id="old", conversation_id="c")
+    captured = {}
+
+    def _spawn(task, *, run_id, **kw):
+        captured["session_id"] = kw.get("session_id")
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="ok",
+                           artifacts=[{"type": "cc_raw_json", "session_id": "fresh"}])
+    backend.spawn.side_effect = _spawn
+    ex.execute("t", conversation_id="__new__", workdir="/p")
+    assert captured["session_id"] is None
+    assert repo.find_session(backend="claude_code", workdir="/p") is None  # 不写回
+
+
+def test_execute_workdir_implicit_resume():
+    """不传 conversation_id 时按 workdir 隐式续上次 session。"""
+    ex, repo, _, backend = _make()
+    repo.save_session(backend="claude_code", session_id="wd-sid", workdir="/proj")
+    captured = {}
+
+    def _spawn(task, *, run_id, **kw):
+        captured["session_id"] = kw.get("session_id")
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="ok",
+                           artifacts=[{"type": "cc_raw_json", "session_id": "wd-sid"}])
+    backend.spawn.side_effect = _spawn
+    ex.execute("t", workdir="/proj")
+    assert captured["session_id"] == "wd-sid"
+
+
+# ── N009: __new__ → force_new 透传 ────────────────────────
+def test_execute_new_marker_passes_force_new():
+    """[N009] conversation_id='__new__' 时 force_new=True 传给 backend spawn。"""
+    ex, _, _, backend = _make()
+    captured = {}
+
+    def _spawn(task, *, run_id, **kw):
+        captured["force_new"] = kw.get("force_new")
+        captured["session_id"] = kw.get("session_id")
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="ok",
+                           artifacts=[{"type": "cc_raw_json", "session_id": "fresh"}])
+    backend.spawn.side_effect = _spawn
+    ex.execute("t", conversation_id="__new__", workdir="/p")
+    assert captured["force_new"] is True
+    assert captured["session_id"] is None  # __new__ 不 resume
+
+
+def test_execute_normal_does_not_force_new():
+    """[N009] 普通对话（含 resume）force_new=False，不影响续对话路径。"""
+    ex, _, _, backend = _make()
+    captured = {}
+
+    def _spawn(task, *, run_id, **kw):
+        captured["force_new"] = kw.get("force_new")
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="ok",
+                           artifacts=[{"type": "cc_raw_json", "session_id": "s"}])
+    backend.spawn.side_effect = _spawn
+    ex.execute("t", conversation_id="conv-1")
+    assert captured["force_new"] is False
+
+
+# ── P1-2: 并发预扣 ───────────────────────────────────────
+def test_concurrent_execute_respects_rate_limit():
+    """并发 execute 不突破频率上限（reserve 锁内原子标 running）。"""
+    import threading
+    from cli_agents.cost_guard import CostGuard
+
+    d = tempfile.mkdtemp()
+    repo = TaskRepository(os.path.join(d, "t.db"))
+    guard = CostGuard(repo, max_calls_per_hour=1, max_calls_per_day=10)
+    trace = TraceWriter(os.path.join(d, "traces"))
+    backend = MagicMock()
+    backend.backend_name = "cc"
+    backend.spawn.side_effect = lambda task, *, run_id, **kw: SpawnOutput(
+        run_id=run_id, exit_code=0, stdout="ok")
+    ex = Executor(backend=backend, repo=repo, guard=guard, trace=trace, default_timeout=60)
+
+    exit_codes: list[int] = []
+    out_lock = threading.Lock()
+
+    def run():
+        out = ex.execute("t")
+        with out_lock:
+            exit_codes.append(out.exit_code)
+
+    threads = [threading.Thread(target=run) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert exit_codes.count(0) == 1    # 仅 1 个突破限额成功
+    assert exit_codes.count(-1) == 4   # 其余被护栏拒
+
+
+# ── P2-5: trace 密度 ─────────────────────────────────────
+def test_execute_trace_includes_session_pid_workdir():
+    """trace 写入含 session_id/pid/workdir/conversation_id（可观测密度）。"""
+    ex, _, trace, backend = _make()
+
+    def _spawn(task, *, run_id, **kw):
+        return SpawnOutput(run_id=run_id, exit_code=0, stdout="ok",
+                           artifacts=[{"type": "pid", "pid": 123},
+                                      {"type": "cc_raw_json", "session_id": "s9"}])
+    backend.spawn.side_effect = _spawn
+    ex.execute("t", workdir="/w", conversation_id="c1")
+    entries = trace.read_all()
+    assert entries
+    e = entries[-1]
+    assert e["workdir"] == "/w"
+    assert e["conversation_id"] == "c1"
+    assert e["session_id"] == "s9"
+    assert e["pid"] == 123

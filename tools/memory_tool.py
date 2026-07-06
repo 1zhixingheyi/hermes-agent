@@ -110,6 +110,72 @@ def _drift_error(path: "Path", bak_path: str) -> Dict[str, Any]:
     }
 
 
+def compute_memory_char_limits(
+    mem_config: dict,
+    model: str,
+    base_url: str = "",
+    api_key: str = "",
+    provider: str = "",
+    config_context_length: int | None = None,
+    custom_providers: list | None = None,
+) -> tuple[int, int]:
+    """Compute memory_char_limit and user_char_limit from model context window.
+
+    ADR: Dynamic memory sizing — init-time only, not on model switch.
+    See agent_init.py ~line 1115 for the full decision record.
+
+    When ``memory_char_limit`` is ``"auto"`` (or absent), the limit is
+    derived from the model's context window:
+
+        limit = clamp(context_length × ratio × chars_per_token, floor, ceiling)
+
+    Defaults (all overridable in config.yaml memory section):
+        ratio = 0.025 (2.5% of context)
+        chars_per_token = 2.75 (mixed CJK/Latin average)
+        floor = 3000 chars, ceiling = 20000 chars
+
+    The ``user_char_limit`` follows proportionally (62.5% of memory limit,
+    matching the original 1375 / 2200 ratio).
+
+    Backward compatible: an explicit integer value bypasses dynamic calc.
+    Called from agent_init.py; not invoked on /model switch.
+
+    Returns (memory_char_limit, user_char_limit).
+    """
+    # --- memory_char_limit ---
+    _raw = mem_config.get("memory_char_limit")
+    _ratio = float(mem_config.get("memory_ratio", 0.025))
+    _floor = int(mem_config.get("memory_char_floor", 3000))
+    _ceiling = int(mem_config.get("memory_char_ceiling", 20000))
+    _chars_per_token = 2.75  # avg for mixed CJK/Latin tokenizers
+
+    if _raw is not None and not (isinstance(_raw, str) and _raw.lower() == "auto"):
+        # Explicit numeric value — use as-is (backward compatible)
+        _mem_limit = int(_raw)
+    else:
+        # Dynamic: resolve model context length
+        from agent.model_metadata import get_model_context_length
+        _ctx_len = get_model_context_length(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            config_context_length=config_context_length,
+            provider=provider,
+            custom_providers=custom_providers,
+        )
+        _computed = int(_ctx_len * _ratio * _chars_per_token)
+        _mem_limit = max(_floor, min(_ceiling, _computed))
+
+    # --- user_char_limit ---
+    _raw_user = mem_config.get("user_char_limit")
+    if _raw_user is not None and not (isinstance(_raw_user, str) and _raw_user.lower() == "auto"):
+        _user_limit = int(_raw_user)
+    else:
+        _user_limit = int(_mem_limit * 0.625)
+
+    return _mem_limit, _user_limit
+
+
 class MemoryStore:
     """
     Bounded curated memory with file persistence. One instance per AIAgent.

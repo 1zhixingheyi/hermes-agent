@@ -10,6 +10,7 @@ GLM coding plan 包月配额制、单价低（$1≈海量 token）、plan 内不
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -52,21 +53,30 @@ class CostGuard:
         self._max_d = max_calls_per_day
         self._max_tok_task = max_tokens_per_task
         self._max_tok_day = max_tokens_per_day
+        self._lock = threading.Lock()  # [P1-2] 并发预扣原子
 
-    def check_and_reserve(self) -> bool:
-        """频率窗内未超限则 True（允许 spawn）。"""
-        calls_h = self._repo.window_sum(field="cnt", since=_hours_ago(1))
-        calls_d = self._repo.window_sum(field="cnt", since=_hours_ago(24))
-        if calls_h >= self._max_h or calls_d >= self._max_d:
-            return False
-        if self._max_tok_day is not None:
-            tok_d = (
-                self._repo.window_sum(field="input_tokens", since=_hours_ago(24))
-                + self._repo.window_sum(field="output_tokens", since=_hours_ago(24))
-            )
-            if tok_d >= self._max_tok_day:
+    def check_and_reserve(self, run_id: str | None = None) -> bool:
+        """[P1-2] 预扣：锁内查频率窗 + 即刻标 running，防并发 race。
+
+        run_id 给定时，允许则在锁内 update_status(running)，使本任务原子计入
+        window_sum，后续并发 reserve 能看到（不会双双通过突破上限）。
+        不传 run_id 时退化为纯检查（向后兼容）。
+        """
+        with self._lock:
+            calls_h = self._repo.window_sum(field="cnt", since=_hours_ago(1))
+            calls_d = self._repo.window_sum(field="cnt", since=_hours_ago(24))
+            if calls_h >= self._max_h or calls_d >= self._max_d:
                 return False
-        return True
+            if self._max_tok_day is not None:
+                tok_d = (
+                    self._repo.window_sum(field="input_tokens", since=_hours_ago(24))
+                    + self._repo.window_sum(field="output_tokens", since=_hours_ago(24))
+                )
+                if tok_d >= self._max_tok_day:
+                    return False
+            if run_id is not None:
+                self._repo.update_status(run_id, "running")
+            return True
 
     def check_task_tokens(self, input_tokens: int, output_tokens: int) -> bool:
         """单任务 token 软上限（默认 None=不限，靠 backend max_turns+timeout 兜底）。"""

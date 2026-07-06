@@ -869,6 +869,57 @@ def _run_review_in_thread(
             pass
 
 
+# [USER-PATCH: skill-protection-20260628] 后台 Review prompt 注入保护清单
+# 背景：让后台 Review LLM 提前知道哪些技能受用户保护，减少无效的修改尝试
+# 注意：这是软层（减少噪声），硬保证在 skill_manager_tool.py 的统一拦截
+# 维护：~/.hermes/skills/.protected 是保护清单（用户维护）
+# 恢复：hermes update 后跑 ~/.hermes/scripts/repatch-skill-protection.py
+def _get_user_protected_skills_notice() -> str:
+    """Read ~/.hermes/skills/.protected and build a prompt notice for the
+    background review fork, so it knows which skills to avoid touching.
+
+    Returns empty string if no protection file exists or it's empty.
+    This is a SOFT layer — the hard guarantee is in skill_manager_tool.py's
+    _background_protection_guard(). The prompt notice reduces wasted attempts.
+    """
+    try:
+        from pathlib import Path as _P
+        prot = _P.home() / ".hermes" / "skills" / ".protected"
+        if not prot.exists():
+            return ""
+        dirs = []
+        names = []
+        for line in prot.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("/"):
+                dirs.append(line)
+            else:
+                names.append(line)
+        if not dirs and not names:
+            return ""
+        parts = [
+            "\n\nUSER-PROTECTED skills (DO NOT edit, patch, delete, or modify these):\n"
+        ]
+        if dirs:
+            parts.append("  Skills under these directories:\n")
+            for d in dirs:
+                parts.append(f"    • {d}/  (ALL skills under this path)\n")
+        if names:
+            parts.append("  Individual skills by name:\n")
+            for n in names:
+                parts.append(f"    • {n}\n")
+        parts.append(
+            "These are research-validated skills the user has personally built. "
+            "Attempting to modify them will be blocked at the tool level. "
+            "If you think one needs updating, note it in your reply instead.\n"
+        )
+        return "".join(parts)
+    except Exception:
+        return ""
+
+
 def spawn_background_review_thread(
     agent: Any,
     messages_snapshot: List[Dict],
@@ -890,6 +941,9 @@ def spawn_background_review_thread(
         prompt = getattr(agent, "_MEMORY_REVIEW_PROMPT", _MEMORY_REVIEW_PROMPT)
     else:
         prompt = getattr(agent, "_SKILL_REVIEW_PROMPT", _SKILL_REVIEW_PROMPT)
+
+    # [USER-PATCH: skill-protection-20260628] 注入保护清单（软层）
+    prompt = prompt + _get_user_protected_skills_notice()
 
     def _target() -> None:
         _run_review_in_thread(agent, messages_snapshot, prompt)

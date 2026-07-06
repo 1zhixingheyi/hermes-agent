@@ -1,5 +1,6 @@
 """cli_agents 配置加载（从 ~/.hermes/config.yaml 的 cli_agents 段）。
 
+[P2-1: multi-backend-20260704] 支持多后端：default_backend 选择 + 各 backend 参数段。
 缺失段则全默认。参考 hermes_cli/config.py 的 yaml.safe_load + 容错模式。
 """
 
@@ -14,6 +15,10 @@ import yaml
 DEFAULT_DB_PATH = "~/.hermes/cli_agents/tasks.db"
 DEFAULT_TRACE_DIR = "~/.hermes/cli_agents/traces"
 
+# 各 backend 的默认工具白名单
+_CC_DEFAULT_TOOLS = ["Read", "Grep", "Glob"]
+_SDK_DEFAULT_TOOLS = ["Read", "Grep", "Glob", "Edit", "Write"]
+
 
 @dataclass
 class CliAgentsConfig:
@@ -24,11 +29,18 @@ class CliAgentsConfig:
     max_calls_per_day: int = 300
     max_tokens_per_task: int | None = None
     max_tokens_per_day: int | None = None
+    # [P2-1] 多后端选择
+    default_backend: str = "claude_code"
+    # claude_code 段
     claude_binary: str = "auto"
-    claude_default_allowed_tools: list[str] = field(
-        default_factory=lambda: ["Read", "Grep", "Glob"]
-    )
+    claude_default_allowed_tools: list[str] = field(default_factory=lambda: list(_CC_DEFAULT_TOOLS))
     claude_default_max_turns: int = 20
+    # claude_sdk 段
+    sdk_model: str = "glm-5.2"
+    sdk_default_allowed_tools: list[str] = field(default_factory=lambda: list(_SDK_DEFAULT_TOOLS))
+    sdk_default_max_turns: int = 20
+    sdk_default_max_budget_usd: float = 1.0
+    # executor
     reaper_on_startup: bool = True
     abort_inflight_on_restart: bool = True
 
@@ -50,6 +62,7 @@ def load_cli_agents_config(config_path: str | Path = "~/.hermes/config.yaml") ->
 def _from_dict(d: dict[str, Any]) -> CliAgentsConfig:
     backends = d.get("backends") or {}
     cc = backends.get("claude_code") or {}
+    ccsdk = backends.get("claude_sdk") or {}
     executor = d.get("executor") or {}
     guard = d.get("guard") or {}
     repo = d.get("repository") or {}
@@ -62,9 +75,14 @@ def _from_dict(d: dict[str, Any]) -> CliAgentsConfig:
         max_calls_per_day=int(guard.get("max_calls_per_day", 300)),
         max_tokens_per_task=guard.get("max_tokens_per_task"),
         max_tokens_per_day=guard.get("max_tokens_per_day"),
+        default_backend=d.get("default_backend", "claude_code"),
         claude_binary=cc.get("binary", "auto"),
-        claude_default_allowed_tools=cc.get("default_allowed_tools", ["Read", "Grep", "Glob"]),
+        claude_default_allowed_tools=cc.get("default_allowed_tools", list(_CC_DEFAULT_TOOLS)),
         claude_default_max_turns=int(cc.get("default_max_turns", 20)),
+        sdk_model=ccsdk.get("model", "glm-5.2"),
+        sdk_default_allowed_tools=ccsdk.get("default_allowed_tools", list(_SDK_DEFAULT_TOOLS)),
+        sdk_default_max_turns=int(ccsdk.get("default_max_turns", 20)),
+        sdk_default_max_budget_usd=float(ccsdk.get("default_max_budget_usd", 1.0)),
         reaper_on_startup=bool(executor.get("reaper_on_startup", True)),
         abort_inflight_on_restart=bool(executor.get("abort_inflight_on_restart", True)),
     )

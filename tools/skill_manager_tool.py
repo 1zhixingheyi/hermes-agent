@@ -559,6 +559,91 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
     return None
 
 
+# ---------------------------------------------------------------------------
+# [USER-PATCH: skill-protection-20260628] 用户技能保护机制
+# 背景：Hermes 后台 Review fork 每 N 轮自动审查对话，可 patch/edit/delete
+# 任意非 bundled/hub 技能。用户经过研究确认的技能不应被自动修改。
+# 目的：后台 Review fork 对 .protected 清单中的技能执行修改/删除时拦截；
+#       前台对话不受限制。
+# 维护：~/.hermes/skills/.protected 是保护清单（用户维护）
+# 恢复：hermes update 后跑 ~/.hermes/scripts/repatch-skill-protection.py
+# ---------------------------------------------------------------------------
+_PROTECTED_FILE = SKILLS_DIR / ".protected"
+
+
+def _load_protected_entries() -> tuple:
+    """Load and parse the .protected file.
+
+    Returns (dirs, names) where dirs is a list of resolved Path objects and
+    names is a set of skill-name strings.
+    """
+    if not _PROTECTED_FILE.exists():
+        return [], set()
+    dirs = []
+    names = set()
+    try:
+        for line in _PROTECTED_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("/"):
+                dirs.append(Path(line).resolve())
+            else:
+                names.add(line)
+    except Exception:
+        pass
+    return dirs, names
+
+
+def _is_protected_skill(name: str, skill_path: Path) -> bool:
+    """Check if a skill is user-protected (by name or by directory).
+
+    Called by _background_protection_guard below.  Pure read — never raises.
+    """
+    dirs, names = _load_protected_entries()
+    if name in names:
+        return True
+    try:
+        resolved = skill_path.resolve()
+        for d in dirs:
+            try:
+                resolved.relative_to(d)
+                return True
+            except ValueError:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _background_protection_guard(name: str, skill_path: Path) -> Optional[str]:
+    """Return error string if the current call is a background review fork
+    attempting to modify/delete a user-protected skill.
+
+    Returns None (allow) for:
+      - foreground calls (normal conversation)
+      - background calls targeting non-protected skills
+      - any ``create`` action (create is checked before calling this)
+
+    Returns error string (block) for:
+      - background review fork modifying a protected skill
+    """
+    try:
+        from tools.skill_provenance import is_background_review
+        if not is_background_review():
+            return None  # foreground — always allow
+    except Exception:
+        return None  # can't determine provenance — fail-open (allow)
+
+    if _is_protected_skill(name, skill_path):
+        return (
+            f"Skill '{name}' is user-protected (.protected list). "
+            f"Background self-improvement review may not modify or delete it. "
+            f"To update this skill, ask the user in conversation."
+        )
+    return None
+
+
 def _resolve_skill_dir(name: str, category: str = None) -> Path:
     """Build the directory path for a new skill, optionally under a category."""
     if category:
@@ -800,6 +885,28 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
             "success": False,
             "error": f"A skill named '{name}' already exists at {existing['path']}."
         }
+
+    # Hard-path second check against external_dirs.  _find_skill above uses
+    # rglob across get_all_skills_dirs(), which can miss skills on filesystems
+    # with intermittent stat failures (notably WSL NTFS mounts under /mnt/).
+    # A direct os.path.exists() on each configured external_dir is cheap and
+    # closes the gap that lets the background review fork create duplicate
+    # copies of skills already managed via external_dirs.
+    try:
+        from agent.skill_utils import get_external_skills_dirs
+        for _ext_dir in get_external_skills_dirs():
+            _conflict = _ext_dir / name / "SKILL.md"
+            if _conflict.exists():
+                return {
+                    "success": False,
+                    "error": (
+                        f"Skill '{name}' already exists in external_dir "
+                        f"{_ext_dir}. Skills managed via external_dirs must "
+                        f"not be duplicated in the local skills directory."
+                    ),
+                }
+    except Exception:
+        pass
 
     # Create the skill directory
     skill_dir = _resolve_skill_dir(name, category)
@@ -1334,6 +1441,16 @@ def skill_manage(
     if gate_result is not None:
         return gate_result
 
+    # ── [USER-PATCH: skill-protection-20260628] 统一保护检查 ──
+    # 后台 Review fork 对 .protected 清单中技能的修改/删除 → 拦截
+    # 前台对话（你和我对话）→ 放行，不做任何检查
+    if action in ("patch", "edit", "delete", "write_file", "remove_file"):
+        _existing = _find_skill(name)
+        if _existing:
+            _bg_err = _background_protection_guard(name, _existing["path"])
+            if _bg_err:
+                return json.dumps({"success": False, "error": _bg_err}, ensure_ascii=False)
+
     if action == "create":
         if not content:
             return tool_error("content is required for 'create'. Provide the full SKILL.md text (frontmatter + body).", success=False)
@@ -1382,11 +1499,24 @@ def skill_manage(
         # user-directed, and those skills belong to the user (the curator must
         # not touch them). Best-effort; telemetry failures never break the tool.
         try:
-            from tools.skill_usage import bump_patch, forget, mark_agent_created
+            from tools.skill_usage import bump_patch, forget, _mutate
             from tools.skill_provenance import is_background_review
             if action == "create":
-                if is_background_review():
-                    mark_agent_created(name)
+                # Record provenance for ALL created skills, regardless of
+                # curation eligibility.  The old code called
+                # mark_agent_created() which internally checks
+                # is_curation_eligible and silently skips bundled/hub skills,
+                # leaving created_by=None even for background-review creations.
+                # We write the origin directly via _mutate (no curation gate)
+                # so .usage.json always distinguishes:
+                #   "background_review" — auto-created by the nudge fork
+                #   "foreground"        — user-directed creation
+                _origin = "background_review" if is_background_review() else "foreground"
+
+                def _set_origin(rec):
+                    rec["created_by"] = _origin
+
+                _mutate(name, _set_origin)
             elif action in {"patch", "edit", "write_file", "remove_file"}:
                 bump_patch(name)
             elif action == "delete":

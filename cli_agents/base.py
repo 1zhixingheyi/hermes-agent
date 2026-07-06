@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 
 @dataclass
@@ -55,6 +55,9 @@ class BackendBase(ABC):
         model: str | None = None,
         timeout: int = 300,
         context: dict[str, Any] | None = None,
+        session_id: str | None = None,  # [USER-PATCH: cc-session-resume-20260704]
+        force_new: bool = False,  # [N009: force-new-fix-20260705] 强制断开旧 client 开新对话（conversation_id='__new__'）
+        on_pid: Callable[[int], None] | None = None,  # [P0-2] backend Popen 后回调，executor 即刻存 pid 供 reaper
     ) -> SpawnOutput:
         """启动后端执行。
 
@@ -68,6 +71,9 @@ class BackendBase(ABC):
             model: 模型覆盖（None=使用后端默认）
             timeout: 超时秒数
             context: 上下文注入包。CLI 后端（CC）通过文件注入，可忽略；API 后端直接用。
+            session_id: 恢复之前的会话上下文（CC --resume）。首次调用不传，后续传入以保持对话连续性。
+            force_new: 强制开新对话。常驻 client 后端（SDK）会先断开旧 client 再建新的；
+                subprocess 后端每次新进程，天然新对话，忽略此参数。
 
         Returns:
             SpawnOutput

@@ -321,6 +321,21 @@ RECALL_SCHEMA = {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "What to search for."},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional per-call tags to filter memories (e.g. ['domain:preference', 'importance:critical']). Overrides config recall_tags when provided.",
+            },
+            "tags_match": {
+                "type": "string",
+                "enum": ["any", "all", "any_strict", "all_strict"],
+                "description": "How to match tags: any (has at least one), all (has all), any_strict/all_strict exclude untagged. Default: any.",
+            },
+            "types": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["world", "experience", "observation"]},
+                "description": "Optional per-call fact types to filter (world/experience/observation). Overrides config recall_types when provided.",
+            },
         },
         "required": ["query"],
     },
@@ -1675,6 +1690,8 @@ class HindsightMemoryProvider(MemoryProvider):
             item.pop("retain_async", None)
             if update_mode is not None:
                 item["update_mode"] = update_mode
+            logger.info("Hindsight retain PAYLOAD: bank=%s, doc=%s, metadata_keys=%s, tags=%s, content_len=%d",
+                         bank_id, document_id, list(item.get("metadata", {}).keys()), item.get("tags"), len(item.get("content", "")))
             logger.debug("Hindsight retain: bank=%s, doc=%s, mode=%s, async=%s, content_len=%d, num_turns=%d",
                          bank_id, document_id, update_mode, retain_async_flag, len(content), num_turns)
             self._run_hindsight_operation(
@@ -1735,13 +1752,22 @@ class HindsightMemoryProvider(MemoryProvider):
                     "bank_id": self._bank_id, "query": query, "budget": self._budget,
                     "max_tokens": self._recall_max_tokens,
                 }
-                if self._recall_tags:
+                # Per-call overrides: tags/types from args take priority over config
+                per_call_tags = args.get("tags")
+                per_call_types = args.get("types")
+                if per_call_tags:
+                    recall_kwargs["tags"] = per_call_tags
+                    recall_kwargs["tags_match"] = args.get("tags_match", "any")
+                elif self._recall_tags:
                     recall_kwargs["tags"] = self._recall_tags
                     recall_kwargs["tags_match"] = self._recall_tags_match
-                if self._recall_types:
+                if per_call_types:
+                    recall_kwargs["types"] = per_call_types
+                elif self._recall_types:
                     recall_kwargs["types"] = self._recall_types
-                logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s",
-                             self._bank_id, len(query), self._budget)
+                logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s, tags=%s, types=%s",
+                             self._bank_id, len(query), self._budget,
+                             recall_kwargs.get("tags"), recall_kwargs.get("types"))
                 resp = self._run_hindsight_operation(lambda client: client.arecall(**recall_kwargs))
                 num_results = len(resp.results) if resp.results else 0
                 logger.debug("Tool hindsight_recall: %d results", num_results)

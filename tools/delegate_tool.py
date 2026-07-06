@@ -2142,6 +2142,40 @@ def _run_single_child(
                 else 0.0
             ),
         }
+
+        # [USER-PATCH: delegation-trace-persistence-20260630]
+        # Persist tool_trace to JSONL file for post-hoc review.
+        # Motivation: 刘岩要求能回看子Agent执行全过程用于改进工作方式。
+        # The tool_trace data already exists in memory (L1803-1835);
+        # this just writes it to disk before the entry is stripped/summarised.
+        try:
+            import json as _json
+            import time as _time
+            from pathlib import Path as _Path
+            trace_dir = _Path.home() / ".hermes" / "logs" / "delegation-traces"
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            trace_record = {
+                "timestamp": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "delegation_id": delegation_id,
+                "task_index": task_index,
+                "goal": goal[:200] if goal else "",
+                "status": status,
+                "exit_reason": exit_reason,
+                "model": entry.get("model"),
+                "duration_seconds": duration,
+                "api_calls": api_calls,
+                "tokens": entry.get("tokens", {}),
+                "tool_trace": tool_trace,
+                "summary": summary[:500] if summary else "",
+            }
+            if status == "failed":
+                trace_record["error"] = entry.get("error", "")
+            trace_file = trace_dir / f"trace-{delegation_id}-{task_index}.jsonl"
+            with open(trace_file, "a", encoding="utf-8") as _tf:
+                _tf.write(_json.dumps(trace_record, ensure_ascii=False) + "\n")
+        except Exception:
+            pass  # fail-open: trace persistence must never break delegation
+
         if status == "failed":
             entry["error"] = result.get("error", "Subagent did not produce a response.")
 

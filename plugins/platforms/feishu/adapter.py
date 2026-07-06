@@ -164,6 +164,26 @@ _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
 _MENTION_RE = re.compile(r"@_user_\d+")
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
+
+
+# [USER-PATCH: feishu-99992402-fallback-20260705]
+# Why: truncate_message() 在 ``` 代码块中间截断 post payload 时,会破坏飞书 post 的 ```
+# 配对,触发 [99992402] field validation failed(与 "content format of the post type is
+# incorrect" 同属 post payload 格式错误)。两者都应回退到纯文本重发。统一用本函数判断
+# 是否命中回退条件,避免每个调用点重复字符串匹配。
+def _is_post_payload_rejected(text: object) -> bool:
+    """True if *text* indicates Feishu rejected a post payload (needs plain-text fallback).
+
+    Accepts an exception, a response/error string, or None. Matches both the classic
+    "content format of the post type is incorrect" and the [99992402] field validation
+    failed raised when a code fence is split across post blocks.
+    """
+    if not text:
+        return False
+    haystack = str(text)
+    return bool(_POST_CONTENT_INVALID_RE.search(haystack) or "99992402" in haystack)
+
+
 # ---------------------------------------------------------------------------
 # Media type sets and upload constants
 # ---------------------------------------------------------------------------
@@ -1964,7 +1984,8 @@ class FeishuAdapter(BasePlatformAdapter):
                         metadata=metadata,
                     )
                 except Exception as exc:
-                    if msg_type != "post" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
+                    # [USER-PATCH: feishu-99992402-fallback-20260705]
+                    if msg_type != "post" or not _is_post_payload_rejected(exc):
                         raise
                     logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
                     response = await self._feishu_send_with_retry(
@@ -1977,7 +1998,12 @@ class FeishuAdapter(BasePlatformAdapter):
                 if (
                     msg_type == "post"
                     and not self._response_succeeded(response)
-                    and _POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or ""))
+                    # [USER-PATCH: feishu-99992402-fallback-20260705]
+                    # Why: response.msg 只含 "field validation failed",不含错误码;
+                    # code 在 response.code(int)。拼接 [code] msg 才能匹配 [99992402]。
+                    and _is_post_payload_rejected(
+                        f"[{getattr(response, 'code', '')}] {getattr(response, 'msg', '')}"
+                    )
                 ):
                     logger.warning("[Feishu] Post payload rejected by API response; falling back to plain text")
                     response = await self._feishu_send_with_retry(
@@ -2013,7 +2039,8 @@ class FeishuAdapter(BasePlatformAdapter):
             request = self._build_update_message_request(message_id=message_id, request_body=body)
             response = await self._run_blocking(self._client.im.v1.message.update, request)
             result = self._finalize_send_result(response, "update failed")
-            if not result.success and msg_type == "post" and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+            # [USER-PATCH: feishu-99992402-fallback-20260705] result.error 形如 "[99992402] field validation failed"
+            if not result.success and msg_type == "post" and _is_post_payload_rejected(result.error):
                 logger.warning("[Feishu] Invalid post update payload rejected by API; falling back to plain text")
                 fallback_body = self._build_update_message_body(
                     msg_type="text",
@@ -4868,7 +4895,8 @@ class FeishuAdapter(BasePlatformAdapter):
                 return response
             except Exception as exc:
                 last_error = exc
-                if msg_type == "post" and _POST_CONTENT_INVALID_RE.search(str(exc)):
+                # [USER-PATCH: feishu-99992402-fallback-20260705] 99992402 是格式错误,重试无意义,直接 raise 交给上层 fallback
+                if msg_type == "post" and _is_post_payload_rejected(exc):
                     raise
                 if attempt >= _FEISHU_SEND_ATTEMPTS - 1:
                     raise

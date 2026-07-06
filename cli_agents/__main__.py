@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from cli_agents.backends.claude_code import ClaudeCodeBackend
+from cli_agents.backend_factory import create_backend
 from cli_agents.config import load_cli_agents_config
 from cli_agents.cost_guard import CostGuard
 from cli_agents.executor import Executor
@@ -33,10 +33,7 @@ def _build_executor(config_path: str) -> Executor:
         max_tokens_per_task=cfg.max_tokens_per_task,
         max_tokens_per_day=cfg.max_tokens_per_day,
     )
-    backend = ClaudeCodeBackend(
-        default_allowed_tools=cfg.claude_default_allowed_tools,
-        default_max_turns=cfg.claude_default_max_turns,
-    )
+    backend = create_backend(cfg)  # [P2-1] 工厂按 cfg.default_backend 选后端
     return Executor(
         backend=backend, repo=repo, guard=guard, trace=trace,
         default_timeout=cfg.default_timeout_seconds,

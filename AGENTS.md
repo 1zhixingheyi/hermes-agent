@@ -601,6 +601,14 @@ embedding, title generation, session_search, etc.) — each task can pin
 its own provider/model/base_url/max_tokens/reasoning_effort. See
 `agent/auxiliary_client.py::_resolve_auto` for resolution order.
 
+Auxiliary model routing and failover are separate concerns: routing chooses the
+normal model for a known task; failover only rescues unavailable/failed calls.
+If a fallback path reuses the runtime main-agent model, pass the runtime
+`base_url`, `api_key`, and `api_mode` captured by `set_runtime_main()` into
+`resolve_provider_client(...)`. Custom/named providers can require the live
+endpoint/key/mode even when the provider/model names look resolvable. Keep sync
+and async branches covered by `TestTryMainAgentModelFallback`.
+
 `curator` holds the background skill-maintenance config —
 `enabled`, `interval_hours`, `min_idle_hours`, `stale_after_days`,
 `archive_after_days`, `backup` (nested).
