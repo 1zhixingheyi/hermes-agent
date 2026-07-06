@@ -325,6 +325,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     "mimo-v2.5": 1048576,
     "mimo-v2-omni": 262144,
     "mimo-v2-flash": 262144,
+    # [USER-PATCH: glm-5.2-context-length-20260704] 注册本地 GLM-5.2（BigModel 中转）的 1M 上下文窗口
     "zai-org/GLM-5.2": 1000000,
     "zai-org/GLM-5": 202752,
 }

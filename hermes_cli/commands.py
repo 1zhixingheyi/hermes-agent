@@ -101,6 +101,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
                gateway_only=True),
     CommandDef("background", "Run a prompt in the background", "Session",
                aliases=("bg", "btw"), args_hint="<prompt>"),
+    # [USER-PATCH: ralph-command-20260704] 注册 ralph/loop 命令（RalphLoop 批量任务编排入口）；下方 ACTIVE_SESSION_BYPASS_COMMANDS 亦加入 "ralph"
     CommandDef("ralph", "Start or manage a RalphLoop batch task orchestration", "Session",
                aliases=("loop",), args_hint="start <prd-path> [--max-turns N] [--budget N] | status | stop"),
     CommandDef("agents", "Show active agents and running tasks", "Session",

@@ -15,6 +15,7 @@ import yaml
 DEFAULT_DB_PATH = "~/.hermes/cli_agents/tasks.db"
 DEFAULT_TRACE_DIR = "~/.hermes/cli_agents/traces"
 
+# [USER-PATCH: multi-backend-config-20260704] 多后端配置：default_backend 选择 + claude_sdk 段（model/工具白名单/budget），含下方 dataclass 字段与 _from_dict 解析（docstring [P2-1] 同属本补丁）
 # 各 backend 的默认工具白名单
 _CC_DEFAULT_TOOLS = ["Read", "Grep", "Glob"]
 _SDK_DEFAULT_TOOLS = ["Read", "Grep", "Glob", "Edit", "Write"]

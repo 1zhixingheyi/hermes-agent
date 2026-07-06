@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+# [USER-PATCH: multi-backend-factory-20260704] 用 backend_factory.create_backend(cfg) 按 cfg.default_backend 选后端，替代原先硬编码的 ClaudeCodeBackend
 from cli_agents.backend_factory import create_backend
 from cli_agents.config import load_cli_agents_config
 from cli_agents.cost_guard import CostGuard

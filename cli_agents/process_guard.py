@@ -28,6 +28,7 @@ from cli_agents.repository import TaskRepository
 logger = logging.getLogger(__name__)
 
 
+# [USER-PATCH: cross-platform-kill-20260704] 全平台进程 kill：检测 pid 语义（/proc/<pid> 存在=POSIX→os.killpg 杀进程组；否则 Windows→taskkill.exe /T /F）。CC 改跑 WSL 原生后，旧版假定 pid 是 Windows pid 用 taskkill → 对 Linux pid 静默失效、孤儿 CC 继续烧配额。含 _has_proc/is_wsl/is_posix_pid/_kill_posix/_kill_windows 及 kill_process_tree/is_pid_alive/reap 改写（docstring [P0-1] 同属本补丁）
 def _has_proc() -> bool:
     """环境是否有 /proc 文件系统（Linux/WSL 有，纯 Windows 无）。"""
     return os.path.isdir("/proc")

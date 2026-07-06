@@ -97,6 +97,7 @@ class TaskRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+                -- [USER-PATCH: repository-sessions-table-20260705] sessions 表：按 (backend,conversation_id,workdir) 存上次 session_id，配 find_session/save_session 供 executor 会话恢复
                 CREATE TABLE IF NOT EXISTS sessions (
                     conversation_id TEXT NOT NULL DEFAULT '',
                     workdir TEXT NOT NULL DEFAULT '',
@@ -143,6 +144,7 @@ class TaskRepository:
         sets: list[str] = ["status = ?"]
         args: list[Any] = [status]
         if status == "running":
+            # [USER-PATCH: repository-running-status-20260705] running 必记 started_at；pid 改为可选（backend Popen 后经 on_pid 补），配合 executor pid-tracking
             # [P0-2] running 必记 started_at；pid 可选（backend Popen 后经 on_pid 补）
             sets.append("started_at = ?")
             args.append(_now_iso())
@@ -197,6 +199,7 @@ class TaskRepository:
             row = c.execute(sql, (since,)).fetchone()
         return float(row[0]) if row else 0.0
 
+    # [USER-PATCH: repository-sessions-table-20260705] find_session/save_session：双键查/写回 session_id（见上方 sessions 表补丁）
     def find_session(self, *, backend: str, conversation_id: str | None = None,
                      workdir: str | None = None) -> str | None:
         """[P1-1] 双键查上次 session_id：conversation_id 优先，否则 workdir。"""

@@ -474,6 +474,7 @@ def _is_curator_managed_record(record: Any) -> bool:
     """Return True when a usage record opts a skill into curator management."""
     if not isinstance(record, dict):
         return False
+    # [USER-PATCH: skill-bg-review-curator-20260704] background_review 创建的 skill 也纳入 curator 自动管理
     cb = record.get("created_by")
     return cb in ("agent", "background_review") or record.get("agent_created") is True
 
@@ -484,6 +485,7 @@ def _is_curator_managed_record(record: Any) -> bool:
 
 def _empty_record() -> Dict[str, Any]:
     return {
+        # [USER-PATCH: skill-bg-review-curator-20260704] 新记录默认 created_by=foreground，与 agent/background_review 创建的区分
         "created_by": "foreground",
         "use_count": 0,
         "view_count": 0,
@@ -651,6 +653,7 @@ def mark_agent_created(skill_name: str) -> None:
     but only this explicit marker makes it eligible for automatic curation.
     """
     def _apply(rec: Dict[str, Any]) -> None:
+        # [USER-PATCH: skill-bg-review-curator-20260704] 标记来源改为 background_review（原 "agent"），区分前台/后台创建的 skill
         rec["created_by"] = "background_review"
     _mutate(skill_name, _apply, require_curation_eligible=True)
 

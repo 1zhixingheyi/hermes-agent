@@ -1243,6 +1243,7 @@ def init_agent(
             agent._user_profile_enabled = mem_config.get("user_profile_enabled", False)
             agent._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
             if agent._memory_enabled or agent._user_profile_enabled:
+                # [USER-PATCH: dynamic-memory-limits-20260615] 用 compute_memory_char_limits() 按模型上下文窗口动态算 memory/user 字符上限（替代硬编码 2200/1375）；memory_char_limit=auto 生效，显式 int 向后兼容，仅 init 时算一次（/model 切换不重算，详见下方 ADR）
                 # ADR: Dynamic memory limits based on model context window
                 # -------------------------------------------------------
                 # Decision: memory_char_limit is computed once at init_agent()

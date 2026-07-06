@@ -56,6 +56,7 @@ class Executor:
         max_turns: int | None = None,
         max_budget_usd: float | None = None,
         timeout: int | None = None,
+        # [USER-PATCH: executor-session-resume-20260705] 会话恢复：conversation_id 显式优先、否则按 workdir 续上次 session；'__new__' 强制开新对话（不查不写）。本方法贯穿的 session 查询/写回 + trace workdir/conversation_id 字段均属本补丁
         conversation_id: str | None = None,
     ) -> SpawnOutput:
         """同步执行：insert → guard 预检 → spawn → record → trace。返回 SpawnOutput。
@@ -91,6 +92,7 @@ class Executor:
                 workdir=workdir,
             )
 
+        # [USER-PATCH: executor-pid-tracking-20260705] on_pid 回调：backend Popen 后即刻把 pid 补进 repo（running 已由 reserve 标记），reaper 启动时按 pid 精确 kill 孤儿（红线①+④）；下方 spawn 的 on_pid= 参数 + trace pid 字段同属本补丁
         # [P0-2] backend Popen 后经 on_pid 即刻补 pid（running 已由 reserve 标记）；
         # spawn 进行中崩溃留下的孤儿，reaper 启动时能按 pid 精确 kill（红线①+④）。
         def _on_pid(pid: int) -> None:
@@ -192,6 +194,7 @@ class Executor:
                 return a.get("path")
         return None
 
+    # [USER-PATCH: executor-session-resume-20260705] 提取 session_id 写回 sessions 表，供下次双键恢复
     @staticmethod
     def _extract_session_id(out: SpawnOutput) -> str | None:
         """[P1-1] 从 artifacts 提取 session_id（取第一个非空）。"""
@@ -202,6 +205,7 @@ class Executor:
                     return sid
         return None
 
+    # [USER-PATCH: executor-pid-tracking-20260705] 提取 subprocess pid 写进 trace
     @staticmethod
     def _extract_pid(out: SpawnOutput) -> int | None:
         """[P2-5] 从 artifacts 提取 pid（subprocess 后端）。"""

@@ -10,6 +10,7 @@ GLM coding plan 包月配额制、单价低（$1≈海量 token）、plan 内不
 
 from __future__ import annotations
 
+# [USER-PATCH: cost-guard-atomic-reserve-20260704] check_and_reserve 改为锁内查频率窗 + 即刻标 running 的原子预扣（self._lock），防并发任务双双通过突破频率上限；run_id=None 时退化为纯检查以向后兼容
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone

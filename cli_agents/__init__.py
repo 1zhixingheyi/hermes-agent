@@ -18,6 +18,7 @@ grep "execute done"/"cc_agent_tool"/"reap" 即可定位 CC 调用。
 如需单独调级别，调 configure_logging(level=...)。
 """
 
+# [USER-PATCH: cli-agents-logging-20260704] cli_agents logger 树配置 helper（propagate 到 Hermes root logger 进 agent.log）；模块 docstring 的 [P2-3] 日志接入说明同属本补丁
 from __future__ import annotations
 
 import logging

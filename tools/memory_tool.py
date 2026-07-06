@@ -110,6 +110,7 @@ def _drift_error(path: "Path", bak_path: str) -> Dict[str, Any]:
     }
 
 
+# [USER-PATCH: dynamic-memory-limits-20260615] compute_memory_char_limits：按模型上下文窗口动态算 memory/user 字符上限（memory_char_limit=auto 时生效，显式 int 向后兼容）。由 init_agent 调用，不在 /model 切换时重算
 def compute_memory_char_limits(
     mem_config: dict,
     model: str,
