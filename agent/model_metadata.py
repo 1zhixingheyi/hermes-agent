@@ -1966,6 +1966,19 @@ def _query_ollama_api_show_uncached(model: str, base_url: str, api_key: str = ""
     if _endpoint_blackholed(server_url):
         return None
 
+    # [USER-PATCH: ccr-probe-fix-20260817] Local-endpoint gating: on a
+    # loopback/private address the waterfall's /api/tags verdict is decisive —
+    # a server root that doesn't serve Ollama's native /api/tags cannot serve
+    # /api/show either (same native API). Skip the POST entirely so unknown
+    # local OpenAI-compatible routers (e.g. 127.0.0.1:3456/v1) stop eating a
+    # 5s timeout + a 499 on their side for every metadata resolution. This is
+    # the single choke point covering both call sites in
+    # get_model_context_length (steps 2b and 5e). Hosted Ollama (ollama.com,
+    # reverse-proxied custom domains) keeps the old behaviour: is_local_endpoint
+    # is False there and the waterfall never ran for it anyway.
+    if is_local_endpoint(base_url) and detect_local_server_type(base_url, api_key=api_key) != "ollama":
+        return None
+
     headers = _auth_headers(api_key)
 
     try:
@@ -2146,13 +2159,21 @@ def _query_local_context_length_uncached(model: str, base_url: str, api_key: str
                             break
 
             # LM Studio / vLLM / llama.cpp: try /v1/models/{model}
-            resp = client.get(f"{server_url}/v1/models/{model}")
-            if resp.status_code == 200:
-                data = resp.json()
-                # vLLM returns max_model_len
-                ctx = data.get("max_model_len") or data.get("context_length") or data.get("max_tokens")
-                if ctx and isinstance(ctx, (int, float)):
-                    return int(ctx)
+            # [USER-PATCH: ccr-probe-fix-20260817] Only when the waterfall
+            # actually recognised one of those server types. When server_type
+            # is None the endpoint is an unknown OpenAI-compatible router
+            # (e.g. a local reverse proxy on 127.0.0.1) whose /v1/models/{id}
+            # is almost certainly not implemented — the GET was a guaranteed
+            # 404. The bare /v1/models list below is a legitimate OpenAI-compat
+            # probe and stays unconditional.
+            if server_type is not None:
+                resp = client.get(f"{server_url}/v1/models/{model}")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    # vLLM returns max_model_len
+                    ctx = data.get("max_model_len") or data.get("context_length") or data.get("max_tokens")
+                    if ctx and isinstance(ctx, (int, float)):
+                        return int(ctx)
 
             # Try /v1/models and find the model in the list.
             # Use _model_id_matches to handle "publisher/slug" vs bare "slug".
