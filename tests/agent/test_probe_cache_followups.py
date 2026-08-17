@@ -44,6 +44,19 @@ def _client_mock(resp):
 
 class TestOllamaApiShowCaching:
 
+    # [USER-PATCH: ccr-probe-fix-20260817] These tests exercise the 30s
+    # result cache in isolation. The local-endpoint /api/show gate added by
+    # the same patch (see TestOllamaApiShowLocalGating in
+    # test_probe_local_gating.py) would fire first and suppress the POST, so
+    # pin the waterfall verdict to "ollama" — the endpoint under test IS
+    # Ollama; the gate is covered by its own dedicated tests.
+    @pytest.fixture(autouse=True)
+    def _pin_ollama_verdict(self):
+        with patch(
+            "agent.model_metadata.detect_local_server_type", return_value="ollama"
+        ):
+            yield
+
     def test_failure_never_memoized(self):
         """A down server must be re-probed on the next call (startup race)."""
         from agent.model_metadata import _query_ollama_api_show
@@ -181,7 +194,10 @@ class TestLocalhostIPv4SiblingSites:
         from agent.model_metadata import _query_ollama_api_show
 
         client = _client_mock(_mock_show_response(131072))
-        with patch("httpx.Client", return_value=client):
+        # [USER-PATCH: ccr-probe-fix-20260817] Pin the waterfall verdict —
+        # this tests the localhost→127.0.0.1 rewrite, not the local gate.
+        with patch("agent.model_metadata.detect_local_server_type", return_value="ollama"), \
+             patch("httpx.Client", return_value=client):
             _query_ollama_api_show("llama3", "http://localhost:11434")
 
         assert client.post.call_args[0][0].startswith("http://127.0.0.1:11434")
