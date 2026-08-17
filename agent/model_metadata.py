@@ -138,6 +138,14 @@ _ENDPOINT_MODEL_CACHE_TTL = 300
 # of being pinned to the stale type for the whole process lifetime.
 # Values are (server_type, monotonic_timestamp).
 _ENDPOINT_PROBE_TTL_SECONDS = 3600.0
+# [USER-PATCH: ccr-probe-fix-20260817] Negative verdicts (waterfall found
+# nothing) get a much shorter TTL: unknown OpenAI-compatible endpoints (e.g.
+# a local router on 127.0.0.1) re-ran the whole 4-protocol waterfall on every
+# metadata resolution, spraying 404s at the endpoint each time. 300s matches
+# _LOCAL_PROBE_DISK_TTL_SECONDS, so a server swap on the same port is
+# re-detected on the same cadence the disk L2 already accepts. Never persisted
+# to disk — a down server must not be pinned by a stale cross-process file.
+_NEGATIVE_PROBE_TTL_SECONDS = 300.0
 _endpoint_probe_path_cache: Dict[str, tuple] = {}
 
 # A configured endpoint that is routable-but-dead — e.g. a corp LAN address
@@ -958,8 +966,19 @@ def detect_local_server_type(base_url: str, api_key: str = "") -> Optional[str]:
     lmstudio_url = _lmstudio_server_root(normalized)
 
     cached = _endpoint_probe_path_cache.get(server_url)
-    if cached is not None and (time.monotonic() - cached[1]) < _ENDPOINT_PROBE_TTL_SECONDS:
-        return cached[0]
+    # [USER-PATCH: ccr-probe-fix-20260817] Positive verdicts live for the full
+    # hour; negative verdicts (None) expire after the much shorter
+    # _NEGATIVE_PROBE_TTL_SECONDS so an endpoint that later comes up (or a
+    # server swap on the same port) is re-detected promptly.
+    if cached is not None:
+        verdict, ts = cached
+        ttl = (
+            _NEGATIVE_PROBE_TTL_SECONDS
+            if verdict is None
+            else _ENDPOINT_PROBE_TTL_SECONDS
+        )
+        if (time.monotonic() - ts) < ttl:
+            return verdict
 
     # The host already blackholed a connect: skip the waterfall below, each leg
     # of which would otherwise burn its full 2s timeout. Deliberately NOT
@@ -1038,6 +1057,13 @@ def detect_local_server_type(base_url: str, api_key: str = "") -> Optional[str]:
     if result is not None:
         _endpoint_probe_path_cache[server_url] = (result, time.monotonic())
         _local_probe_disk_put("server_type", server_url, result)
+    else:
+        # [USER-PATCH: ccr-probe-fix-20260817] Memoize the negative verdict in
+        # memory only, with the short TTL above — NOT to disk, preserving the
+        # existing "a down/unknown server is never pinned cross-process"
+        # design. Without this, every metadata resolution re-ran the full
+        # waterfall against endpoints that will never answer it (404 spray).
+        _endpoint_probe_path_cache[server_url] = (None, time.monotonic())
     return result
 
 
@@ -1940,6 +1966,19 @@ def _query_ollama_api_show_uncached(model: str, base_url: str, api_key: str = ""
     if _endpoint_blackholed(server_url):
         return None
 
+    # [USER-PATCH: ccr-probe-fix-20260817] Local-endpoint gating: on a
+    # loopback/private address the waterfall's /api/tags verdict is decisive —
+    # a server root that doesn't serve Ollama's native /api/tags cannot serve
+    # /api/show either (same native API). Skip the POST entirely so unknown
+    # local OpenAI-compatible routers (e.g. 127.0.0.1:3456/v1) stop eating a
+    # 5s timeout + a 499 on their side for every metadata resolution. This is
+    # the single choke point covering both call sites in
+    # get_model_context_length (steps 2b and 5e). Hosted Ollama (ollama.com,
+    # reverse-proxied custom domains) keeps the old behaviour: is_local_endpoint
+    # is False there and the waterfall never ran for it anyway.
+    if is_local_endpoint(base_url) and detect_local_server_type(base_url, api_key=api_key) != "ollama":
+        return None
+
     headers = _auth_headers(api_key)
 
     try:
@@ -2120,13 +2159,21 @@ def _query_local_context_length_uncached(model: str, base_url: str, api_key: str
                             break
 
             # LM Studio / vLLM / llama.cpp: try /v1/models/{model}
-            resp = client.get(f"{server_url}/v1/models/{model}")
-            if resp.status_code == 200:
-                data = resp.json()
-                # vLLM returns max_model_len
-                ctx = data.get("max_model_len") or data.get("context_length") or data.get("max_tokens")
-                if ctx and isinstance(ctx, (int, float)):
-                    return int(ctx)
+            # [USER-PATCH: ccr-probe-fix-20260817] Only when the waterfall
+            # actually recognised one of those server types. When server_type
+            # is None the endpoint is an unknown OpenAI-compatible router
+            # (e.g. a local reverse proxy on 127.0.0.1) whose /v1/models/{id}
+            # is almost certainly not implemented — the GET was a guaranteed
+            # 404. The bare /v1/models list below is a legitimate OpenAI-compat
+            # probe and stays unconditional.
+            if server_type is not None:
+                resp = client.get(f"{server_url}/v1/models/{model}")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    # vLLM returns max_model_len
+                    ctx = data.get("max_model_len") or data.get("context_length") or data.get("max_tokens")
+                    if ctx and isinstance(ctx, (int, float)):
+                        return int(ctx)
 
             # Try /v1/models and find the model in the list.
             # Use _model_id_matches to handle "publisher/slug" vs bare "slug".
