@@ -22,8 +22,21 @@ def _clear_local_ctx_probe_cache():
     import agent.model_metadata as _mm
 
     _mm._LOCAL_CTX_PROBE_CACHE.clear()
+    # [USER-PATCH: ccr-probe-fix-20260817] detect_local_server_type now also
+    # memoizes NEGATIVE verdicts (short TTL). Tests that leave the real
+    # detect unmocked (e.g. TestGetModelContextLengthLocalFallback) can seed
+    # a (None, ts) entry that would suppress the detect mock in later tests
+    # — clear the server-type cache too. Also clear the blackhole cache: on
+    # hosts where loopback connects hang (sandboxed CI runners), the same
+    # unmocked detect records a blackhole entry that short-circuits every
+    # later local probe in this file (pre-existing flakiness, made visible
+    # by the same pollution path).
+    _mm._endpoint_probe_path_cache.clear()
+    _mm._endpoint_blackhole_cache.clear()
     yield
     _mm._LOCAL_CTX_PROBE_CACHE.clear()
+    _mm._endpoint_probe_path_cache.clear()
+    _mm._endpoint_blackhole_cache.clear()
 
 
 
@@ -140,6 +153,25 @@ class TestQueryLocalContextLengthModelsList:
         resp.json.return_value = body
         return resp
 
+    def _client(self, detail_resp, list_resp):
+        """Client mock that routes GETs by URL, not call order.
+
+        [USER-PATCH: ccr-probe-fix-20260817] server_type=None no longer issues
+        the /v1/models/{model} detail GET, so tests can't assume call order.
+        """
+        client_mock = MagicMock()
+        client_mock.__enter__ = lambda s: client_mock
+        client_mock.__exit__ = MagicMock(return_value=False)
+        client_mock.post.return_value = self._make_resp(404, {})
+
+        def side_effect(url, **kwargs):
+            # A detail GET ends with "/v1/models/<id>"; the list GET is bare.
+            base = url.rsplit("/v1/models", 1)[0] + "/v1/models"
+            return detail_resp if url != base else list_resp
+
+        client_mock.get.side_effect = side_effect
+        return client_mock
+
     def test_models_list_max_model_len(self):
         """Finds context length for model in /v1/models list."""
         from agent.model_metadata import _query_local_context_length
@@ -152,18 +184,7 @@ class TestQueryLocalContextLengthModelsList:
             ]
         })
 
-        call_count = [0]
-        def side_effect(url, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return detail_resp  # /v1/models/omnicoder-9b
-            return list_resp  # /v1/models
-
-        client_mock = MagicMock()
-        client_mock.__enter__ = lambda s: client_mock
-        client_mock.__exit__ = MagicMock(return_value=False)
-        client_mock.post.return_value = self._make_resp(404, {})
-        client_mock.get.side_effect = side_effect
+        client_mock = self._client(detail_resp, list_resp)
 
         with patch("agent.model_metadata.detect_local_server_type", return_value=None), \
              patch("httpx.Client", return_value=client_mock):
@@ -185,18 +206,7 @@ class TestQueryLocalContextLengthModelsList:
             ]
         })
 
-        call_count = [0]
-        def side_effect(url, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return detail_resp
-            return list_resp
-
-        client_mock = MagicMock()
-        client_mock.__enter__ = lambda s: client_mock
-        client_mock.__exit__ = MagicMock(return_value=False)
-        client_mock.post.return_value = self._make_resp(404, {})
-        client_mock.get.side_effect = side_effect
+        client_mock = self._client(detail_resp, list_resp)
 
         with patch("agent.model_metadata.detect_local_server_type", return_value=None), \
              patch("httpx.Client", return_value=client_mock):
@@ -223,18 +233,7 @@ class TestQueryLocalContextLengthModelsList:
             ]
         })
 
-        call_count = [0]
-        def side_effect(url, **kwargs):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return detail_resp  # /v1/models/{model}
-            return list_resp  # /v1/models
-
-        client_mock = MagicMock()
-        client_mock.__enter__ = lambda s: client_mock
-        client_mock.__exit__ = MagicMock(return_value=False)
-        client_mock.post.return_value = self._make_resp(404, {})
-        client_mock.get.side_effect = side_effect
+        client_mock = self._client(detail_resp, list_resp)
 
         with patch("agent.model_metadata.detect_local_server_type", return_value=None), \
              patch("httpx.Client", return_value=client_mock):
@@ -254,16 +253,7 @@ class TestQueryLocalContextLengthModelsList:
             ]
         })
 
-        call_count = [0]
-        def side_effect(url, **kwargs):
-            call_count[0] += 1
-            return detail_resp if call_count[0] == 1 else list_resp
-
-        client_mock = MagicMock()
-        client_mock.__enter__ = lambda s: client_mock
-        client_mock.__exit__ = MagicMock(return_value=False)
-        client_mock.post.return_value = self._make_resp(404, {})
-        client_mock.get.side_effect = side_effect
+        client_mock = self._client(detail_resp, list_resp)
 
         with patch("agent.model_metadata.detect_local_server_type", return_value=None), \
              patch("httpx.Client", return_value=client_mock):
