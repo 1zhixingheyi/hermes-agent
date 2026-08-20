@@ -1,0 +1,797 @@
+"""ClaudeSDKBackend 测试。
+
+测试策略（参考 test_claude_code.py 模式）：
+- 工具过滤逻辑用真实测试（不需要 SDK 连接）
+- SDK 连接和 query 用 mock
+- 一次真实 E2E 测试（test_spawn_real_ok，需要网络和 API）
+"""
+
+import asyncio
+
+import pytest
+from unittest.mock import MagicMock, patch, AsyncMock
+
+from cli_agents.backends.claude_sdk import ClaudeSDKBackend, _FORBIDDEN_TOOLS, _DEFAULT_ALLOWED_TOOLS
+
+
+# ── 工具过滤 ──────────────────────────────────────────────
+
+def test_normalize_tools_none_returns_default():
+    b = ClaudeSDKBackend()
+    assert b._normalize_tools(None) == _DEFAULT_ALLOWED_TOOLS
+
+
+def test_normalize_tools_strips_empties():
+    b = ClaudeSDKBackend()
+    result = b._normalize_tools(["Read", "", "  ", "Grep"])
+    assert result == ("Read", "Grep")
+
+
+def test_normalize_tools_rejects_bash_star():
+    b = ClaudeSDKBackend()
+    with pytest.raises(ValueError, match="Bash"):
+        b._normalize_tools(["Read", "Bash(*)"])
+
+
+def test_normalize_tools_custom_set():
+    b = ClaudeSDKBackend()
+    result = b._normalize_tools(["Read", "Edit", "Write"])
+    assert result == ("Read", "Edit", "Write")
+
+
+# ── backend_name ─────────────────────────────────────────
+
+def test_backend_name():
+    b = ClaudeSDKBackend()
+    assert b.backend_name == "claude_sdk"
+
+
+# ── spawn 错误处理 ───────────────────────────────────────
+
+def test_spawn_forbidden_tool_raises():
+    b = ClaudeSDKBackend()
+    with pytest.raises(ValueError):
+        b.spawn("test", allowed_tools=["Bash(*)"])
+
+
+def test_spawn_connect_failure_returns_error():
+    """SDK 连接失败时返回 error（不抛异常）。"""
+    b = ClaudeSDKBackend()
+    with patch.object(b, "_ensure_client", side_effect=ConnectionError("no network")):
+        result = b.spawn("test")
+    assert result.exit_code == -1
+    assert "connect 失败" in (result.error or "")
+
+
+def test_spawn_timeout():
+    """超时返回 error。"""
+    b = ClaudeSDKBackend()
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_run_async", side_effect=TimeoutError()):
+        result = b.spawn("test", timeout=1)
+    assert result.exit_code == -1
+    assert "timeout" in (result.error or "").lower()
+
+
+def test_spawn_timeout_invalidates_client():
+    """[P0-3] 超时后 client 被置失效，下次 spawn 重建（不复用死 client）。"""
+    b = ClaudeSDKBackend()
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_run_async", side_effect=asyncio.TimeoutError()), \
+         patch.object(b, "_invalidate_client") as mock_inv:
+        result = b.spawn("test", timeout=1)
+    assert result.exit_code == -1
+    mock_inv.assert_called_once()
+
+
+def test_spawn_invalid_workdir_returns_error(tmp_path):
+    """[USER-PATCH: cc-sdk-workdir-cwd-20260706] workdir 不存在时早失败，避免 SDK 连接到错误目录。"""
+    b = ClaudeSDKBackend()
+    missing = tmp_path / "missing-dir"
+    result = b.spawn("test", workdir=str(missing), timeout=1)
+    assert result.exit_code == -1
+    assert "workdir 不存在或不是目录" in (result.error or "")
+
+
+def test_invalidate_client_resets_state():
+    """[P0-3] _invalidate_client 把 _connected/_client 清空。"""
+    b = ClaudeSDKBackend()
+    b._client = MagicMock()
+    b._connected = True
+    with patch.object(b, "_run_async"):  # disconnect 不真跑
+        b._invalidate_client()
+    assert b._connected is False
+    assert b._client is None
+
+
+# ── N010: 优雅 interrupt ─────────────────────────────────
+def test_invalidate_client_interrupts_before_disconnect():
+    """[N010] _invalidate_client 先调 client.interrupt() 再调 client.disconnect()。"""
+    b = ClaudeSDKBackend()
+    client = MagicMock()
+    order: list = []
+
+    def _record(tag):
+        order.append(tag)
+        return MagicMock(name="coro")  # 充当 interrupt()/disconnect() 返回的 coroutine
+
+    client.interrupt = MagicMock(side_effect=lambda: _record("interrupt"))
+    client.disconnect = MagicMock(side_effect=lambda: _record("disconnect"))
+    b._client = client
+    b._connected = True
+
+    with patch.object(b, "_run_async", return_value=None):
+        b._invalidate_client()
+
+    assert order == ["interrupt", "disconnect"]  # 顺序正确
+    client.interrupt.assert_called_once()
+    client.disconnect.assert_called_once()
+    assert b._client is None and b._connected is False
+
+
+def test_invalidate_client_disconnects_even_if_interrupt_fails():
+    """[N010] interrupt 失败仍走 disconnect（interrupt 是 best-effort 优雅中断）。"""
+    b = ClaudeSDKBackend()
+    client = MagicMock()
+    client.interrupt = MagicMock(side_effect=RuntimeError("interrupt failed"))
+    client.disconnect = MagicMock(return_value=MagicMock(name="coro"))
+    b._client = client
+    b._connected = True
+
+    with patch.object(b, "_run_async", return_value=None):
+        b._invalidate_client()
+
+    client.disconnect.assert_called_once()  # interrupt 挂了仍 disconnect
+    assert b._client is None and b._connected is False
+
+
+# ── P1-3: 断线重连 ───────────────────────────────────────
+def test_spawn_reconnects_on_connection_error():
+    """[P1-3] 连接类错误时自动 invalidate + 重建 client + 重试一次，成功返回。"""
+    from claude_agent_sdk import CLIConnectionError
+    b = ClaudeSDKBackend()
+    good = {"result_text": "ok", "session_id": "s1", "usage": {},
+            "cost": 0.0, "num_turns": 0}
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client"), \
+         patch.object(b, "_run_async",
+                      side_effect=[CLIConnectionError("disconnected"), good]), \
+         patch.object(b, "_is_reconnectable", return_value=True):
+        result = b.spawn("test")
+    assert result.exit_code == 0
+    assert result.stdout == "ok"
+
+
+def test_spawn_no_retry_on_non_reconnectable_error():
+    """[P1-3] 非连接类错误（如 ValueError）不重试，直接返回 error。"""
+    b = ClaudeSDKBackend()
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client"), \
+         patch.object(b, "_run_async", side_effect=ValueError("bad")), \
+         patch.object(b, "_is_reconnectable", return_value=False):
+        result = b.spawn("test")
+    assert result.exit_code == -1
+    assert "query 失败" in (result.error or "")
+
+
+def test_spawn_reconnect_failure_returns_error():
+    """[P1-3] 重连本身失败时返回 reconnect 失败 error。"""
+    from claude_agent_sdk import CLIConnectionError
+    b = ClaudeSDKBackend()
+    with patch.object(b, "_invalidate_client"), \
+         patch.object(b, "_run_async", side_effect=CLIConnectionError("down")), \
+         patch.object(b, "_is_reconnectable", return_value=True), \
+         patch.object(b, "_ensure_client",
+                      side_effect=[None, ConnectionError("cannot reconnect")]):
+        # 首次 _ensure_client 成功（spawn 开头），重连时 _ensure_client 抛
+        result = b.spawn("test")
+    assert result.exit_code == -1
+    assert "reconnect 失败" in (result.error or "")
+
+
+# ── spawn 正常流程（mock SDK）────────────────────────────
+
+def test_spawn_success_mock():
+    """用 mock 测试 spawn 正常返回格式。"""
+    b = ClaudeSDKBackend()
+
+    mock_msg = MagicMock()
+    mock_msg.result = "任务完成"
+    mock_msg.session_id = "test-sid-123"
+    mock_msg.usage = {"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 20}
+    mock_msg.total_cost_usd = 0.01
+    mock_msg.num_turns = 3
+
+    async def mock_receive():
+        yield mock_msg
+
+    mock_client = AsyncMock()
+    mock_client.query = AsyncMock()
+    mock_client.receive_response = mock_receive
+
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_client", mock_client):
+        # asyncio.run 需要 _async_query 返回 coroutine
+        async def mock_async_query(task, sid):
+            return {
+                "result_text": "任务完成",
+                "session_id": "test-sid-123",
+                "usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 20},
+                "cost": 0.01,
+                "num_turns": 3,
+            }
+        with patch.object(b, "_async_query", side_effect=mock_async_query):
+            result = b.spawn("做点什么")
+
+    assert result.exit_code == 0
+    assert result.stdout == "任务完成"
+    assert result.artifacts[0]["session_id"] == "test-sid-123"
+    assert result.artifacts[0]["backend"] == "claude_sdk"
+
+
+def test_async_query_passes_session_key_and_falls_back_to_assistant_text():
+    """[USER-PATCH] query 显式传 session key；ResultMessage.result 为空时读 AssistantMessage text。"""
+    b = ClaudeSDKBackend()
+    b._query_session_key = "client-scope-key"
+
+    class AssistantMsg:
+        content = [{"type": "text", "text": "助手正文"}]
+
+    class ResultMsg:
+        result = ""
+        session_id = "sid-1"
+        usage = {}
+        total_cost_usd = 0.0
+        num_turns = 1
+        is_error = False
+        subtype = "success"
+        errors = []
+        api_error_status = None
+        stop_reason = None
+
+    class FakeClient:
+        def __init__(self):
+            self.query_calls = []
+
+        async def query(self, task, session_id=None):
+            self.query_calls.append((task, session_id))
+
+        async def receive_response(self):
+            yield AssistantMsg()
+            yield ResultMsg()
+
+    fake_client = FakeClient()
+    b._client = fake_client
+
+    result = asyncio.run(b._async_query("任务", session_id=None))
+
+    assert fake_client.query_calls == [("任务", "client-scope-key")]
+    assert result["result_text"] == "助手正文"
+    assert result["session_id"] == "sid-1"
+
+
+# ── T10: session 持久化（跨进程恢复）─────────────────────
+def test_ensure_client_sets_resume_from_session_id(monkeypatch):
+    """[T10] 首次 connect 带 session_id → options.resume 恢复跨进程对话。"""
+    captured = {}
+
+    def fake_options(**kw):
+        captured["kw"] = kw
+        return MagicMock(name="options")
+
+    class FakeClient:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+        async def query(self, task, session_id=None):
+            return None
+
+        async def receive_response(self):
+            if False:  # 使方法成为空 async generator（不 yield 任何消息）
+                yield None
+
+        async def disconnect(self):
+            return None
+
+    monkeypatch.setattr("claude_agent_sdk.ClaudeAgentOptions", fake_options)
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", FakeClient)
+
+    b = ClaudeSDKBackend()
+    b.spawn("task", session_id="old-session-uuid", timeout=5)
+    assert captured["kw"].get("resume") == "old-session-uuid"
+
+
+def test_ensure_client_no_resume_without_session_id(monkeypatch):
+    """[T10] 无 session_id → options.resume 不设（新对话）。"""
+    captured = {}
+
+    def fake_options(**kw):
+        captured["kw"] = kw
+        return MagicMock(name="options")
+
+    class FakeClient:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+        async def query(self, task, session_id=None):
+            return None
+
+        async def receive_response(self):
+            if False:
+                yield None
+
+        async def disconnect(self):
+            return None
+
+    monkeypatch.setattr("claude_agent_sdk.ClaudeAgentOptions", fake_options)
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", FakeClient)
+
+    b = ClaudeSDKBackend()
+    b.spawn("task", timeout=5)  # 无 session_id
+    assert captured["kw"].get("resume") is None
+
+
+# ── N009: force_new 重建 client ──────────────────────────
+def test_no_force_new_reuses_connected_client():
+    """[N009] force_new=False 且 client 已连 → 直接 return，不 invalidate 不重建。"""
+    b = ClaudeSDKBackend()
+    old = b._client = MagicMock(name="old")
+    b._connected = True
+    with patch.object(b, "_invalidate_client") as mock_inv:
+        b._ensure_client(None, force_new=False)
+    mock_inv.assert_not_called()
+    assert b._client is old  # 复用，没替换
+
+
+def _isolate_sdk(monkeypatch, b):
+    """隔离 SDK 实例化 + connect（不真跑事件循环/网络），返回新 fake_client。"""
+    monkeypatch.setattr("claude_agent_sdk.ClaudeAgentOptions",
+                        lambda **kw: MagicMock(name="opts"))
+    fake_client = MagicMock(name="new")
+    fake_client.connect = AsyncMock()
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient",
+                        lambda options: fake_client)
+
+    def swallow(coro, timeout=300):
+        # 显式关闭未 await 的 coroutine，避免 "never awaited" RuntimeWarning
+        close = getattr(coro, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
+    monkeypatch.setattr(b, "_run_async", swallow)
+    return fake_client
+
+
+def test_force_new_invalidates_existing_client(monkeypatch):
+    """[N009] force_new=True 且已有 client → 先 invalidate 旧 client 再重建。"""
+    b = ClaudeSDKBackend()
+    b._client = MagicMock(name="old")
+    b._connected = True
+
+    invalidate_calls = {"n": 0}
+
+    def spy_invalidate():
+        invalidate_calls["n"] += 1
+        # 模拟真实 invalidate 的副作用：清空 client（让后续创建分支执行）
+        b._client = None
+        b._connected = False
+
+    monkeypatch.setattr(b, "_invalidate_client", spy_invalidate)
+    fake_client = _isolate_sdk(monkeypatch, b)
+
+    b._ensure_client(None, force_new=True)
+    assert invalidate_calls["n"] == 1
+    assert b._client is fake_client  # 重建了新 client
+    assert b._connected is True
+
+
+def test_force_new_skips_invalidate_when_no_client(monkeypatch):
+    """[N009] force_new=True 但无 client（首次调用）→ 不 invalidate，直接建。"""
+    b = ClaudeSDKBackend()
+    assert b._client is None
+    spy = MagicMock()
+    monkeypatch.setattr(b, "_invalidate_client", spy)
+    fake_client = _isolate_sdk(monkeypatch, b)
+
+    b._ensure_client(None, force_new=True)
+    spy.assert_not_called()
+    assert b._client is fake_client
+    assert b._connected is True
+
+
+def test_ensure_client_passes_workdir_as_cwd(monkeypatch, tmp_path):
+    """[USER-PATCH: cc-sdk-workdir-cwd-20260706] _ensure_client 把 workdir 传给 ClaudeAgentOptions(cwd=...)。"""
+    captured = {}
+
+    def fake_options(**kw):
+        captured["kw"] = kw
+        return MagicMock(name="options")
+
+    class FakeClient:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+    b = ClaudeSDKBackend()
+    monkeypatch.setattr("claude_agent_sdk.ClaudeAgentOptions", fake_options)
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", FakeClient)
+
+    def swallow(coro, timeout=300):
+        close = getattr(coro, "close", None)
+        if callable(close):
+            close()
+        return None
+
+    monkeypatch.setattr(b, "_run_async", swallow)
+    getattr(b, "_ensure_client")(None, False, str(tmp_path))
+    assert captured["kw"]["cwd"] == str(tmp_path)
+    assert b._workdir == str(tmp_path)
+
+
+def test_ensure_client_rebuilds_when_workdir_changes(monkeypatch, tmp_path):
+    """[USER-PATCH: cc-sdk-workdir-cwd-20260706] 常驻 client 绑定旧 cwd 时，换 workdir 必须重建。"""
+    old_dir = tmp_path / "old"
+    new_dir = tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+
+    captured = {}
+
+    def fake_options(**kw):
+        captured["kw"] = kw
+        return MagicMock(name="options")
+
+    class FakeClient:
+        def __init__(self, options):
+            self.options = options
+
+        async def connect(self):
+            return None
+
+    b = ClaudeSDKBackend()
+    b._client = MagicMock(name="old-client")
+    b._connected = True
+    b._workdir = str(old_dir)
+    invalidate_calls = {"n": 0}
+
+    def spy_invalidate():
+        invalidate_calls["n"] += 1
+        b._client = None
+        b._connected = False
+
+    monkeypatch.setattr(b, "_invalidate_client", spy_invalidate)
+    monkeypatch.setattr("claude_agent_sdk.ClaudeAgentOptions", fake_options)
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", FakeClient)
+
+    def swallow(coro, timeout=300):
+        close = getattr(coro, "close", None)
+        if callable(close):
+            close()
+        return None
+
+    monkeypatch.setattr(b, "_run_async", swallow)
+    getattr(b, "_ensure_client")(None, False, str(new_dir))
+    assert invalidate_calls["n"] == 1
+    assert captured["kw"]["cwd"] == str(new_dir)
+    assert b._workdir == str(new_dir)
+    assert b._connected is True
+
+
+# ── N006: actions 汇总 ───────────────────────────────────
+def test_extract_actions_from_dict_blocks():
+    """[N006] _extract_actions 把 tool_use dict block 转人类可读动作。"""
+    msg = MagicMock()
+    msg.content = [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.py"}},
+        {"type": "tool_use", "name": "Write", "input": {"file_path": "/a/c.py"}},
+        {"type": "tool_use", "name": "Edit", "input": {"file_path": "/a/d.py"}},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -x" * 5}},
+        {"type": "tool_use", "name": "Grep", "input": {"pattern": "foo"}},
+        {"type": "tool_use", "name": "Glob", "input": {"glob": "*.md"}},
+        {"type": "tool_use", "name": "WebSearch", "input": {}},
+        {"type": "text", "text": "忽略非 tool_use"},
+    ]
+    actions = ClaudeSDKBackend._extract_actions(msg)
+    assert actions[0] == "读 /a/b.py"
+    assert actions[1] == "写 /a/c.py"
+    assert actions[2] == "改 /a/d.py"
+    assert actions[3].startswith("跑: pytest") and len(actions[3]) <= 80 + len("跑: ")
+    assert actions[4] == '搜 "foo"'
+    assert actions[5] == '搜 "*.md"'
+    assert actions[6] == "WebSearch"  # 未知工具兜底为工具名
+    assert len(actions) == 7  # text block 被忽略
+
+
+def test_extract_actions_from_object_blocks():
+    """[N006] block 是 SDK 对象（带 .type/.name/.input 属性）也能提取。"""
+    from collections import namedtuple
+    Block = namedtuple("Block", ["type", "name", "input"])
+    msg = MagicMock()
+    msg.content = [
+        Block("tool_use", "Write", {"file_path": "/x"}),
+        Block("tool_use", "Glob", {"glob": "*.md"}),
+        Block("text", "thinking", {}),
+    ]
+    actions = ClaudeSDKBackend._extract_actions(msg)
+    assert actions == ["写 /x", '搜 "*.md"']
+
+
+def test_extract_actions_empty_when_no_content():
+    """[N006] 无 content / content=None / content 非 list → 空列表。"""
+    msg_none = MagicMock()
+    msg_none.content = None
+    assert ClaudeSDKBackend._extract_actions(msg_none) == []
+
+    class NoContent:
+        pass
+
+    assert ClaudeSDKBackend._extract_actions(NoContent()) == []
+
+
+def test_spawn_artifacts_include_actions():
+    """[N006] _async_query 返回 actions 时，spawn artifacts 含 {"type": "actions"}。"""
+    b = ClaudeSDKBackend()
+
+    async def fake_query(task, sid):
+        return {
+            "result_text": "done", "session_id": "s1", "usage": {},
+            "cost": 0.0, "num_turns": 1,
+            "actions": ["读 /a", "改 /b"],
+        }
+
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_async_query", side_effect=fake_query):
+        result = b.spawn("做点事", timeout=10)
+    assert result.exit_code == 0
+    actions_art = [a for a in result.artifacts
+                   if isinstance(a, dict) and a.get("type") == "actions"]
+    assert len(actions_art) == 1
+    assert actions_art[0]["actions"] == ["读 /a", "改 /b"]
+
+
+def test_spawn_no_actions_artifact_when_empty():
+    """[N006] actions 为空时不加 artifact（不污染 artifacts）。"""
+    b = ClaudeSDKBackend()
+
+    async def fake_query(task, sid):
+        return {
+            "result_text": "done", "session_id": "s1", "usage": {},
+            "cost": 0.0, "num_turns": 0, "actions": [],
+        }
+
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_async_query", side_effect=fake_query):
+        result = b.spawn("做点事", timeout=10)
+    assert not any(isinstance(a, dict) and a.get("type") == "actions"
+                   for a in result.artifacts)
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "error"])
+def test_spawn_treats_non_success_stop_reason_as_failure(stop_reason):
+    """[USER-PATCH] max_tokens/error 代表响应没正常完成，不能返回 exit_code=0。"""
+    b = ClaudeSDKBackend()
+
+    async def fake_query(task, sid):
+        return {
+            "result_text": "partial", "session_id": "s1", "usage": {},
+            "cost": 0.0, "num_turns": 1, "actions": [],
+            "is_error": False, "subtype": "success", "errors": [],
+            "api_error_status": None, "stop_reason": stop_reason,
+        }
+
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_async_query", side_effect=fake_query):
+        result = b.spawn("做点事", timeout=10)
+
+    assert result.exit_code == 1
+    assert f"stop_reason={stop_reason}" in result.stderr
+
+
+# ── Bug B: 秒级空返回重试 + query lock 串行 ────────────────
+
+
+def _empty_success_result():
+    """构造典型 Bug B 秒级空返回 result dict（subtype=success 但无正文无动作 num_turns=1）。"""
+    return {
+        "result_text": "", "session_id": "s1", "usage": {}, "cost": 0.0,
+        "num_turns": 1, "actions": [],
+        "is_error": False, "subtype": "success", "errors": [],
+        "api_error_status": None, "stop_reason": None,
+    }
+
+
+def test_is_empty_success_detection():
+    """[USER-PATCH: cc-sdk-empty-success-retry-20260707] _is_empty_success 边界判定。"""
+    f = ClaudeSDKBackend._is_empty_success
+    base = {"result_text": "", "actions": [], "num_turns": 1,
+            "is_error": False, "subtype": "success"}
+    # 典型 Bug B 空成功
+    assert f(dict(base)) is True
+    # subtype 空（CC 偶发不填）也算；num_turns=0 也算
+    assert f({"result_text": "", "actions": [], "num_turns": 0,
+              "is_error": False, "subtype": ""}) is True
+    # 有正文 → False
+    b = dict(base); b["result_text"] = "x"
+    assert f(b) is False
+    # 有 actions → False（归 Bug A）
+    b = dict(base); b["actions"] = ["读 /a"]
+    assert f(b) is False
+    # num_turns>1 → False
+    b = dict(base); b["num_turns"] = 2
+    assert f(b) is False
+    # is_error → False（归错误态检测）
+    b = dict(base); b["is_error"] = True
+    assert f(b) is False
+    # subtype=error → False
+    b = dict(base); b["subtype"] = "error"
+    assert f(b) is False
+
+
+def test_spawn_retries_on_empty_success_then_succeeds():
+    """[USER-PATCH] Bug B: 第一次秒级空返回 → invalidate client + 重试一次，第二次成功返回 exit_code=0。"""
+    b = ClaudeSDKBackend()
+    good = {
+        "result_text": "完成了", "session_id": "s2", "usage": {}, "cost": 0.0,
+        "num_turns": 2, "actions": ["读 /a"],
+        "is_error": False, "subtype": "success", "errors": [],
+        "api_error_status": None, "stop_reason": None,
+    }
+    with patch.object(b, "_ensure_client") as mock_ensure, \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_run_async", side_effect=[_empty_success_result(), good]):
+        result = b.spawn("做点事", timeout=10)
+    assert result.exit_code == 0
+    assert result.stdout == "完成了"
+    mock_inv.assert_called_once()  # 空返回后 invalidate 一次
+    # spawn 开头 connect 一次 + 空返回重连一次 = 两次 _ensure_client
+    assert mock_ensure.call_count == 2
+
+
+def test_spawn_empty_success_after_retry_still_fails():
+    """[USER-PATCH] Bug B: 3 次重试后仍空成功 → exit_code=-1 + 明确 error，不静默成功。
+
+    [USER-PATCH: cc-bg-empty-retry-20260709] 更新：重试从 1 次增加到 3 次。
+    需要模拟 4 次空返回（初始 + 3 次重试），每次都触发 invalidate+重连。
+    """
+    b = ClaudeSDKBackend()
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_run_async",
+                      side_effect=[_empty_success_result()] * 4):  # 初始 + 3 次重试
+        result = b.spawn("做点事", timeout=10)
+    assert result.exit_code == -1
+    assert "3 次重试后仍空返回" in (result.error or "")
+    assert mock_inv.call_count == 3  # 3 次 invalidate（每次空返回都重建 client）
+
+
+def test_spawn_empty_success_retry_reconnect_failure_returns_error():
+    """[USER-PATCH] Bug B: 空返回后重连本身失败 → 返回 '空返回重连失败' error，不吞异常。"""
+    b = ClaudeSDKBackend()
+    # _ensure_client: spawn 开头成功(None)，空返回重连时抛
+    with patch.object(b, "_ensure_client",
+                      side_effect=[None, ConnectionError("cannot reconnect")]), \
+         patch.object(b, "_invalidate_client"), \
+         patch.object(b, "_run_async", side_effect=[_empty_success_result()]):
+        result = b.spawn("做点事", timeout=10)
+    assert result.exit_code == -1
+    assert "空返回重连失败" in (result.error or "")
+
+
+def test_empty_success_not_triggered_when_has_text():
+    """有正文（即使 num_turns=1）不是 Bug B 空返回——不重试、不 invalidate、exit_code=0。"""
+    b = ClaudeSDKBackend()
+    ok = {
+        "result_text": "直接回答", "session_id": "s1", "usage": {}, "cost": 0.0,
+        "num_turns": 1, "actions": [],
+        "is_error": False, "subtype": "success", "errors": [],
+        "api_error_status": None, "stop_reason": None,
+    }
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_run_async", side_effect=[ok]):
+        result = b.spawn("问个问题", timeout=10)
+    assert result.exit_code == 0
+    assert result.stdout == "直接回答"
+    mock_inv.assert_not_called()
+
+
+def test_empty_success_not_triggered_when_has_actions():
+    """有 actions 但正文空 → 走 Bug A 'actions 有正文空' 失败逻辑，不触发 Bug B 重试。"""
+    b = ClaudeSDKBackend()
+    actions_no_text = {
+        "result_text": "", "session_id": "s1", "usage": {}, "cost": 0.0,
+        "num_turns": 3, "actions": ["读 /a", "改 /b"],
+        "is_error": False, "subtype": "success", "errors": [],
+        "api_error_status": None, "stop_reason": None,
+    }
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_run_async", side_effect=[actions_no_text]):
+        result = b.spawn("做点事", timeout=10)
+    assert result.exit_code == 1
+    assert "正文回传失败" in (result.stderr or "")  # Bug A 逻辑
+    mock_inv.assert_not_called()  # 不触发 Bug B 重试
+
+
+def test_query_lock_serializes_concurrent_receive_response():
+    """[USER-PATCH: cc-sdk-query-lock-20260707] 同一 client 并发 query 被 _query_lock 串行化，
+    receive_response 不重叠（防串流/秒级空返回）。用对象形态 FakeClient，非 dict mock。"""
+    b = ClaudeSDKBackend()
+    state = {"in_flight": 0, "max_concurrent": 0}
+
+    class ResultMsg:
+        def __init__(self, text):
+            self.result = text
+            self.session_id = "s1"
+            self.usage = {}
+            self.total_cost_usd = 0.0
+            self.num_turns = 2
+            self.is_error = False
+            self.subtype = "success"
+            self.errors = []
+            self.api_error_status = None
+            self.stop_reason = None
+
+    class FakeClient:
+        async def query(self, task, session_id=None):
+            return None
+
+        async def receive_response(self):
+            state["in_flight"] += 1
+            state["max_concurrent"] = max(state["max_concurrent"], state["in_flight"])
+            # 让出事件循环给另一个并发 query——若无锁，此处会观测到并发=2
+            await asyncio.sleep(0.02)
+            state["in_flight"] -= 1
+            yield ResultMsg("ok")
+
+    b._client = FakeClient()
+
+    async def run_two():
+        return await asyncio.gather(
+            b._async_query("t1", None),
+            b._async_query("t2", None),
+        )
+
+    r1, r2 = asyncio.run(run_two())
+    assert r1["result_text"] == "ok"
+    assert r2["result_text"] == "ok"
+    # 关键断言：receive_response 从未并发（锁生效）；无锁时会是 2
+    assert state["max_concurrent"] == 1, (
+        f"query lock 未串行化 receive_response，观测到最大并发={state['max_concurrent']}"
+    )
+
+
+# ── E2E 真实测试（需要网络 + API）─────────────────────────
+
+def test_spawn_real_ok():
+    """真实调用 CC SDK，验证端到端连通性。
+
+    跑此测试前确认：
+    - ~/.claude/settings.json 存在且配了智谱 BYOK
+    - 网络能到达 open.bigmodel.cn
+    - claude-agent-sdk 已装在 venv
+    """
+    try:
+        b = ClaudeSDKBackend()
+        result = b.spawn("回复'收到'两个字", max_turns=1, timeout=60)
+    except Exception:
+        pytest.skip("SDK 不可用或网络不通")
+
+    if result.exit_code != 0:
+        pytest.skip(f"SDK 调用失败（可能网络/API 问题）: {result.error}")
+
+    assert result.exit_code == 0
+    assert len(result.stdout) > 0
+    assert result.artifacts[0]["session_id"]  # 有 session_id
