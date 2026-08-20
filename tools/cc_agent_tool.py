@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -263,18 +264,31 @@ CC_AGENT_TASK_SCHEMA = {
 _REQUIREMENT_INDEX = "/home/liuyan/projects_wsl/mine/task-system/.taskmaster/requirement_index.json"
 
 
-def _validate_requirement_refs(refs: list[str]) -> str | None:
-    """返回错误消息；None=通过（或索引不可读已降级放行）。"""
+# [USER-PATCH: codex-review-d234-20260820] D-② fail-open 留痕：requirement 索引
+# 不可读时仍放行（跨系统文件依赖不能阻塞派发），但必须 warning 日志留痕，
+# 不静默跳过校验（Codex 审查 D-②）。
+def _load_requirement_known() -> set[str] | None:
+    """读 requirement_index.json 返回已知 ID 集合；不可读返回 None
+    （fail-open 放行，warning 已留痕）。"""
     try:
         import json as _json
         with open(_REQUIREMENT_INDEX, encoding="utf-8") as f:
             index = _json.load(f)
-        known = {
+        return {
             r.get("requirement_id") or r.get("id")
             for r in index.get("requirements", []) if isinstance(r, dict)
         }
     except Exception as exc:  # noqa: BLE001
-        logger.warning("p5 校验降级：requirement_index.json 不可读(%s)，放行 %s", exc, refs)
+        logger.warning(
+            "p5 校验降级（fail-open）：requirement_index.json 不可读(%s)，跳过校验放行", exc,
+        )
+        return None
+
+
+def _validate_requirement_refs(refs: list[str]) -> str | None:
+    """返回错误消息；None=通过（或索引不可读已降级放行+留痕）。"""
+    known = _load_requirement_known()
+    if known is None:
         return None
     missing = [r for r in refs if r not in known]
     if missing:
@@ -282,31 +296,105 @@ def _validate_requirement_refs(refs: list[str]) -> str | None:
     return None
 
 
+# [USER-PATCH: codex-review-d234-20260820] D-④ 项目名注册表：
+# cli_agents/project_registry.json（canonical 名 → 绝对路径，初始内容复制自
+# task-system/projects.json）。project_canonical 优先从注册表解析 workdir；
+# 未命中注册表写 NULL 不猜测（废弃旧路径启发式，注册表是唯一权威，
+# SCHEMA-20260819-001 §3 / Codex 审查 D-④）。
+_PROJECT_REGISTRY = Path(__file__).resolve().parents[1] / "cli_agents" / "project_registry.json"
+
+
+def _load_project_registry() -> dict[str, str]:
+    """读注册表 {canonical: abs_path}。不可读返回 {}（fail-open 不阻塞派发，
+    warning 留痕——project_canonical 将为 NULL）。每次读文件：注册表可被
+    外部更新（加项目不需重启），派发频率低，文件 IO 成本可忽略。"""
+    try:
+        import json as _json
+        data = _json.loads(Path(_PROJECT_REGISTRY).read_text(encoding="utf-8"))
+        projects = data.get("projects") if isinstance(data, dict) else None
+        if not isinstance(projects, dict):
+            return {}
+        return {str(k): str(v) for k, v in projects.items() if isinstance(v, str)}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "project_registry.json 不可读(%s)：project_canonical 将为 NULL", exc,
+        )
+        return {}
+
+
 def _derive_project_canonical(workdir: str | None) -> str | None:
     """[USER-PATCH: p5-trace-context-20260819] SCHEMA-20260819-001 §3：
-    workdir → canonical 项目名（目录名权威）。可推导才写，否则 None
-    （PG 留 NULL，dashboard 侧 A2 映射表兜底归一化）。
+    workdir → canonical 项目名。
+    [USER-PATCH: codex-review-d234-20260820] D-④：注册表优先——workdir 等于
+    注册路径或为其子路径 → 返回该 canonical 名；未命中返回 None（写 NULL，
+    不猜测，dashboard 侧自行归一化兜底）。
     """
     if not workdir:
         return None
-    wd = workdir.rstrip("/")
-    if "/projects_wsl/mine/" in wd:
-        return wd.split("/projects_wsl/mine/")[1].split("/")[0] or None
-    if wd.startswith(str(Path.home() / ".hermes")):
-        return "infra-hermes"
-    if "/agent/" in wd:  # /home/liuyan/agent/<name>
-        return wd.split("/agent/")[1].split("/")[0] or None
+    try:
+        wd = str(Path(workdir).expanduser()).rstrip("/")
+    except Exception:  # noqa: BLE001  # 极端输入（如纯 '~' 展开异常）兜底
+        return None
+    if not wd:
+        return None
+    for canonical, root in _load_project_registry().items():
+        r = root.rstrip("/")
+        if wd == r or wd.startswith(r + "/"):
+            return canonical
     return None
+
+
+# [USER-PATCH: codex-review-d234-20260820] D-② trace_context 自动提取：
+# 调用方未显式传 *_refs 时，从任务描述文本提取格式完全匹配的
+# R-/D-/N-YYYYMMDD-NNN ID。保守：词边界 + 定长（8 位日期、3 位序号），
+# 模糊变体（位数不符、前缀粘连）一律不提取（Codex 审查 D-②）。
+_TRACE_ID_RE = re.compile(r"\b([RDN])-(\d{8})-(\d{3})\b")
+
+
+def _extract_trace_ids(text: str) -> dict[str, list[str]]:
+    """从文本提取 {'R': [...], 'D': [...], 'N': [...]}，去重保序。"""
+    found: dict[str, list[str]] = {"R": [], "D": [], "N": []}
+    for prefix, date, seq in _TRACE_ID_RE.findall(text or ""):
+        rid = f"{prefix}-{date}-{seq}"
+        if rid not in found[prefix]:
+            found[prefix].append(rid)
+    return found
+
+
+def _filter_extracted_requirements(refs: list[str]) -> list[str]:
+    """D-② 自动提取的 R-ID 软过滤：不在 requirement 索引中的剔除
+    （warning 留痕），不阻塞派发。与显式传参的硬校验
+    （_validate_requirement_refs：不存在→拒绝）语义不同：显式=治理声明
+    必须真实存在；提取=文本弱关联，宁缺毋滥，避免文本误引用阻塞派发。"""
+    known = _load_requirement_known()
+    if known is None:  # 索引不可读 fail-open（warning 已在 _load 内留痕）
+        return refs
+    dropped = [r for r in refs if r not in known]
+    if dropped:
+        logger.warning("自动提取的 requirement_refs 不在索引中，已剔除: %s", dropped)
+    return [r for r in refs if r in known]
 
 
 def _build_trace_context(args: dict, workdir: str | None):
     """[USER-PATCH: p5-trace-context-20260819] 从派发参数组装追溯上下文。
+    [USER-PATCH: codex-review-d234-20260820] D-②：各 *_refs 字段独立
+    "显式优先，缺省自动提取"——显式传参代表调用方声明（requirement 走
+    _validate_requirement_refs 硬校验）；未显式传时从 task 文本提取
+    格式完全匹配的 ID（requirement 提取值经索引软过滤，不阻塞派发）。
     返回 (requirement_refs, project_canonical, trace_context)。
     """
     from datetime import datetime, timezone
-    requirement_refs = [str(r).strip() for r in (args.get("requirement_refs") or []) if str(r).strip()]
-    decision_refs = [str(r).strip() for r in (args.get("decision_refs") or []) if str(r).strip()]
-    need_refs = [str(r).strip() for r in (args.get("need_refs") or []) if str(r).strip()]
+    task_text = str(args.get("task") or "")
+
+    def _clean(raw) -> list[str]:
+        return [str(r).strip() for r in (raw or []) if str(r).strip()]
+
+    extracted = _extract_trace_ids(task_text)
+    requirement_refs = _clean(args.get("requirement_refs"))
+    if not requirement_refs:
+        requirement_refs = _filter_extracted_requirements(extracted["R"])
+    decision_refs = _clean(args.get("decision_refs")) or extracted["D"]
+    need_refs = _clean(args.get("need_refs")) or extracted["N"]
     trace_ctx = {
         "requirement_refs": requirement_refs,
         "decision_refs": decision_refs,

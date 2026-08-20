@@ -6,11 +6,14 @@ process_guard.reaper() 标 aborted（不续跑，用户接受重启丢，红线�
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # 任务状态机
 STATES = (
@@ -46,6 +49,11 @@ class TaskRecord:
     created_at: str = ""
     started_at: str | None = None
     finished_at: str | None = None
+    # [USER-PATCH: codex-review-d234-20260820] D-③ SQLite 权威源补追溯三列
+    # （TEXT 存 JSON；旧库由 _ensure_trace_columns 幂等 ALTER 补列）
+    requirement_refs: list[str] | None = None
+    project_canonical: str | None = None
+    trace_context: dict | None = None
 
 
 def _now_iso() -> str:
@@ -94,17 +102,26 @@ class TaskRepository:
         except Exception:
             return None
 
-    def _pg_execute(self, sql: str, args: tuple = ()) -> None:
-        """PG 执行（尽力而为，失败静默）"""
+    def _pg_execute(self, sql: str, args: tuple = (), context: str = "") -> None:
+        """PG 执行（尽力而为，不阻塞主链路）。
+        [USER-PATCH: codex-review-d234-20260820] D-③ 失败不静默：降级/失败都
+        必须留 warning 日志（含 context/run_id）——SQLite 权威源已保底，但
+        PG 镜像缺失必须可观测（Codex 审查 D-③）。未配置 PG（_pg=None）
+        静默跳过，不算失败。"""
+        if not self._pg:
+            return
         conn = self._pg_conn()
         if conn is None:
+            logger.warning(
+                "PG 双写降级（连接不可达）%s sql=%s...", context, sql[:80],
+            )
             return
         try:
             with conn:
                 with conn.cursor() as c:
                     c.execute(sql, args)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PG 双写失败 %s: %s", context, exc)
         finally:
             try:
                 conn.close()
@@ -115,6 +132,25 @@ class TaskRepository:
         conn = sqlite3.connect(self._db_path)
         conn.row_factory = sqlite3.Row
         return conn
+
+    # [USER-PATCH: codex-review-d234-20260820] D-③ SQLite 权威源补追溯三列：
+    # requirement_refs/project_canonical/trace_context（TEXT 存 JSON；SQLite
+    # 无 text[]/jsonb）。新库 CREATE TABLE 自带；旧库（表已存在、缺列）由
+    # PRAGMA table_info 检查后幂等 ALTER 补列（Codex 审查 D-③：权威源必须
+    # 存追溯字段，不能只写 PG 镜像）。
+    _TRACE_COLUMNS = (
+        ("requirement_refs", "ALTER TABLE tasks ADD COLUMN requirement_refs TEXT"),
+        ("project_canonical", "ALTER TABLE tasks ADD COLUMN project_canonical TEXT"),
+        ("trace_context", "ALTER TABLE tasks ADD COLUMN trace_context TEXT"),
+    )
+
+    def _ensure_trace_columns(self, c: sqlite3.Connection) -> None:
+        """幂等补列：表已存在但缺追溯列时 ALTER（重复执行无副作用）。"""
+        existing = {row[1] for row in c.execute("PRAGMA table_info(tasks)")}
+        for col, ddl in self._TRACE_COLUMNS:
+            if col not in existing:
+                c.execute(ddl)
+                logger.info("repository: tasks 表补列 %s（幂等迁移）", col)
 
     def _init_schema(self) -> None:
         with self._conn() as c:
@@ -137,7 +173,10 @@ class TaskRepository:
                     cc_debug_log_path TEXT,
                     created_at TEXT NOT NULL,
                     started_at TEXT,
-                    finished_at TEXT
+                    finished_at TEXT,
+                    requirement_refs TEXT,
+                    project_canonical TEXT,
+                    trace_context TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
@@ -151,11 +190,14 @@ class TaskRepository:
                 );
                 """
             )
+            self._ensure_trace_columns(c)
 
     # [USER-PATCH: p5-trace-context-20260819] SCHEMA-20260819-001 §4：
-    # 派发时携带追溯上下文写入 PG agent_tasks 新列（requirement_refs/project_canonical/
-    # trace_context）。SQLite 权威源不加列（hermes 自身不消费，PG 供 dashboard 查询）。
-    # PG 写失败静默降级（_pg_execute 语义），不阻塞派发——SQLite 至少保住 run_id。
+    # 派发时携带追溯上下文写入 agent_tasks 新列（requirement_refs/project_canonical/
+    # trace_context）。
+    # [USER-PATCH: codex-review-d234-20260820] D-③：SQLite 权威源必存三列
+    # （旧版只写 PG 镜像，PG 失败即追溯永久缺失）；PG 失败降级留 warning
+    # 含 run_id（_pg_execute context 参数），不阻塞派发（Codex 审查 D-③）。
     def insert(
         self, *, run_id: str, task: str, backend: str, workdir: str | None = None,
         requirement_refs: list[str] | None = None,
@@ -164,11 +206,16 @@ class TaskRepository:
     ) -> str:
         import json as _json
         now = _now_iso()
+        req_json = _json.dumps(list(requirement_refs or []), ensure_ascii=False)
+        ctx_json = _json.dumps(trace_context or {}, ensure_ascii=False)
+        # SQLite 权威源：三列必存（TEXT 存 JSON）
         with self._conn() as c:
             c.execute(
-                "INSERT INTO tasks(run_id, backend, task, workdir, status, created_at) "
-                "VALUES(?, ?, ?, ?, 'queued', ?)",
-                (run_id, backend, task, workdir, now),
+                "INSERT INTO tasks(run_id, backend, task, workdir, status, created_at, "
+                "requirement_refs, project_canonical, trace_context) "
+                "VALUES(?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+                (run_id, backend, task, workdir, now,
+                 req_json, project_canonical, ctx_json),
             )
         # [USER-PATCH: ops-pg-dual-write-20260805] PG 镜像
         # [USER-PATCH: p5-trace-context-20260819] 追溯列与基础列一次写入（DDL 已幂等加列）
@@ -178,8 +225,8 @@ class TaskRepository:
             "VALUES(%s, %s, %s, %s, 'queued', %s, %s, %s, %s::jsonb) "
             "ON CONFLICT (run_id) DO NOTHING",
             (run_id, backend, task, workdir, now,
-             list(requirement_refs or []), project_canonical,
-             _json.dumps(trace_context or {}, ensure_ascii=False)),
+             list(requirement_refs or []), project_canonical, ctx_json),
+            context=f"insert run_id={run_id}",
         )
         return run_id
 
@@ -229,6 +276,7 @@ class TaskRepository:
         self._pg_execute(
             f"UPDATE agent_tasks SET {', '.join(pg_sets)} WHERE run_id=%s",
             tuple(args),
+            context=f"update_status run_id={run_id}",  # [USER-PATCH: codex-review-d234-20260820]
         )
 
     def update_result(
@@ -251,6 +299,7 @@ class TaskRepository:
             "WHERE run_id=%s",
             (exit_code, cost_usd, input_tokens, output_tokens,
              cache_read_tokens, num_turns, cc_debug_log_path, run_id),
+            context=f"update_result run_id={run_id}",  # [USER-PATCH: codex-review-d234-20260820]
         )
 
     def window_sum(self, *, field: str, since: str) -> float:
@@ -326,10 +375,22 @@ class TaskRepository:
             "ON CONFLICT(backend, conversation_id, workdir) DO UPDATE SET "
             "session_id=excluded.session_id, updated_at=excluded.updated_at",
             (cid, wd, backend, session_id, now),
+            context=f"save_session backend={backend} session={session_id}",  # [USER-PATCH: codex-review-d234-20260820]
         )
 
 
 def _row_to_record(row: sqlite3.Row) -> TaskRecord:
+    # [USER-PATCH: codex-review-d234-20260820] D-③ 读回追溯三列（旧记录 NULL → None）
+    import json as _json
+
+    def _load_json(raw, default):
+        if raw is None or raw == "":
+            return default
+        try:
+            return _json.loads(raw)
+        except (TypeError, ValueError):
+            return default
+
     return TaskRecord(
         run_id=row["run_id"], backend=row["backend"], task=row["task"],
         status=row["status"], workdir=row["workdir"], pid=row["pid"],
@@ -341,4 +402,7 @@ def _row_to_record(row: sqlite3.Row) -> TaskRecord:
         cc_debug_log_path=row["cc_debug_log_path"],
         created_at=row["created_at"], started_at=row["started_at"],
         finished_at=row["finished_at"],
+        requirement_refs=_load_json(row["requirement_refs"], None),
+        project_canonical=row["project_canonical"],
+        trace_context=_load_json(row["trace_context"], None),
     )
