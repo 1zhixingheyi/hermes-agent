@@ -38,6 +38,14 @@ class Executor:
         # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 限流重派策略（C1）：
         # None=429 失败仍落 failed（旧行为）。
         retry: "RetryPolicy | None" = None,
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约（§5.1）：
+        # owner_instance_id=执行 worker 实例标识（Hermes 进程 UUID）；lease=None
+        # 时跳过租约（向后兼容旧测试/旧部署）。
+        owner_instance_id: str | None = None,
+        lease: "LeaseManager | None" = None,
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 reconciler（§5.1）：
+        # None=不跑对账（旧行为）。
+        reconciler: "Reconciler | None" = None,
     ) -> None:
         self._backend = backend
         self._repo = repo
@@ -46,6 +54,9 @@ class Executor:
         self._default_timeout = default_timeout
         self._precheck = precheck
         self._retry = retry
+        self._owner_instance_id = owner_instance_id
+        self._lease = lease
+        self._reconciler = reconciler
 
     def reap_on_start(self) -> int:
         """启动时收孤儿（红线④）。第一期 repo 通常无 running，空跑。"""
@@ -53,6 +64,14 @@ class Executor:
         if n:
             logger.info("reap_on_start: %d orphaned tasks aborted", n)
         return n
+
+    def reconcile_restart(self) -> int:
+        """[USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 重启对账：不假装无损
+        续跑——所有 running 任务标 interrupted_by_restart + 事件 + 通知。
+        由 Gateway 启动路径调用（替代直接 reap 的"静默标 aborted"语义）。"""
+        if self._reconciler is None:
+            return 0
+        return self._reconciler.reconcile_restart()
 
     def status(self, run_id: str) -> TaskRecord | None:
         return self._repo.get(run_id)
@@ -69,8 +88,11 @@ class Executor:
         requirement_refs: list[str] | None = None,
         project_canonical: str | None = None,
         trace_context: dict | None = None,
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：逻辑任务键。
+        # 首次 execute 缺省 = run_id；重派延续原值（F7 去重按它）。
+        logical_task_id: str | None = None,
     ) -> SpawnOutput:
-        """同步执行：insert → guard 预检 → spawn → record → trace。返回 SpawnOutput。
+        """同步执行：insert → precheck → guard → spawn → record → trace。返回 SpawnOutput。
 
         [P1-1] 会话恢复：conversation_id 显式优先，否则按 workdir 隐式续上次 session；
         conversation_id='__new__' 强制开新对话（不查不写）。
@@ -153,6 +175,22 @@ class Executor:
         def _on_pid(pid: int) -> None:
             self._repo.update_status(run_id, "running", pid=pid)
 
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约：guard reserve 后
+        # 在 running 任务上写 attempt 元数据 + 初始租约 + fence=1（§5.1）。
+        # fence 用于结束时结果写入守卫（防旧 worker 复活覆盖）。fence_holder[0]
+        # 随续租递增（闭包与结尾共享最新值）。
+        fence_holder: list[int] | None = None
+        if self._lease is not None:
+            owner = self._owner_instance_id or "unknown-owner"
+            logical = logical_task_id or run_id
+            try:
+                _attempt_id, fence = self._lease.start(
+                    run_id, logical_task_id=logical, owner_instance_id=owner,
+                )
+                fence_holder = [fence]
+            except Exception as exc:  # noqa: BLE001 — 租约失败不阻断执行
+                logger.warning("start_attempt 失败 run_id=%s: %s", run_id, exc)
+
         # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 观测挂件（B1/B2）：
         # spawn 开始即初始化观测列；backend 消息流经 on_event 刷新 phase/
         # last_event_at，429 退避路径记 next_retry_at。StallMonitor（daemon）另
@@ -160,6 +198,27 @@ class Executor:
         from cli_agents.progress import ProgressTracker
         tracker = ProgressTracker(self._repo, run_id)
         tracker.on_start()
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：消息流同时续租——
+        # 有事件=活着=自动续租（SDK 常驻后端长任务不会因租约过期被 reconciler
+        # 误标 expired）。fence_holder[0] 跟踪最新 fence（renew 成功后更新），
+        # 避免闭包持旧值二次续租失配。
+        if fence_holder is not None:
+            _orig_on_event = tracker.on_event
+
+            def _on_event_wrapper(evt: dict) -> None:
+                _orig_on_event(evt)
+                try:
+                    if self._lease is not None and self._owner_instance_id:
+                        new_fence = self._lease.renew(
+                            run_id, owner_instance_id=self._owner_instance_id,
+                            expected_fence=fence_holder[0],
+                        )
+                        if new_fence is not None:
+                            fence_holder[0] = new_fence
+                except Exception:  # noqa: BLE001 — 续租失败不打断消息流
+                    pass
+
+            tracker.on_event = _on_event_wrapper  # type: ignore[method-assign]
 
         # spawn（backend 内部 Popen + timeout + kill_process_tree）
         effective_timeout = (
@@ -198,7 +257,11 @@ class Executor:
         # artifact 取 classify_outcome 结果写入 tasks.outcome/outcome_reason。
         # 无该 artifact 的后端/旧路径 → 两列保持 NULL（向后兼容）。
         outcome_fields = self._extract_outcome(out)
-        self._repo.update_result(
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 fencing：带 expected_fence
+        # 写结果——若租约已被接管（fence 不匹配），写入被拒（旧 worker 复活不覆盖
+        # 新 attempt 正文，AC-F7-4 幂等产出）。用 fence_holder[0]（续租后的最新值）。
+        fence_arg = fence_holder[0] if fence_holder is not None else None
+        result_ok = self._repo.update_result(
             run_id,
             exit_code=out.exit_code,
             cost_usd=cost,
@@ -209,8 +272,21 @@ class Executor:
             cc_debug_log_path=self._extract_debug_log(out),
             outcome=outcome_fields["outcome"],
             outcome_reason=outcome_fields["reason"],
+            expected_fence=fence_arg,
         )
-        self._repo.update_status(run_id, status, error=out.error)
+        status_ok = self._repo.update_status(run_id, status, error=out.error,
+                                             expected_fence=fence_arg)
+        if (fence_arg is not None) and (not result_ok or not status_ok):
+            # 幂等产出防御：fence 不匹配说明本 attempt 已被接管/终态由他方写入，
+            # 只追加事件，不覆盖正文。
+            logger.warning(
+                "executor fence 不匹配 run_id=%s fence=%s result_ok=%s status_ok=%s "
+                "（旧 worker 复活，写入被拒，已记录冲突事件）",
+                run_id, fence_arg, result_ok, status_ok,
+            )
+            self._repo.add_event(run_id, "result_conflict_fenced", {
+                "expected_fence": fence_arg, "status": status,
+            })
         if retry_pending:
             next_probe_at = self._retry.next_probe_at()
             self._repo.set_retry_pending(
