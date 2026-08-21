@@ -2758,8 +2758,30 @@ def _format_async_delegation(evt: dict) -> str:
         lines.append(f"Toolsets: {', '.join(toolsets)}")
     lines.append(f"Role: {role}   Model: {model}")
     lines.append(f"Status: {status}   API calls: {api_calls}   Duration: {duration}s")
+
+    # [USER-PATCH: cc-reliability-v2-20260821] H7 结果投影渲染（SPEC §3.1）：
+    # CC 后台任务事件带 result_text（从会话 JSONL 重投影的最终报告正文，
+    # ≤40KB+截断标注），优先于 summary（summary 是 500 字预览且可能是错误
+    # 投影的旧正文）。result_ref/cc_session_id 附在正文后，Hermes 可按引用
+    # 重取完整正文（R-H7-2）。老事件（普通 delegate_task）无这些键 → 原渲染
+    # 路径不变。
+    result_text = evt.get("result_text")
+    result_ref = evt.get("result_ref")
+    cc_session_id = evt.get("cc_session_id")
+
     lines.append("--- RESULT ---")
-    if status in ("completed", "success") and summary:
+    if result_text:
+        lines.append(result_text)
+        if status not in ("completed", "success") and error:
+            lines.append(f"(error: {error})")
+        if cc_session_id:
+            lines.append(f"CC session: {cc_session_id}")
+        if isinstance(result_ref, dict) and result_ref:
+            lines.append(
+                "Full body ref (result_ref): "
+                + json.dumps(result_ref, ensure_ascii=False)
+            )
+    elif status in ("completed", "success") and summary:
         lines.append(summary)
     elif status == "interrupted":
         lines.append(
