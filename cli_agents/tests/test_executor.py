@@ -309,3 +309,34 @@ def test_execute_trace_includes_session_pid_workdir():
     assert e["conversation_id"] == "c1"
     assert e["session_id"] == "s9"
     assert e["pid"] == 123
+
+
+# ── [USER-PATCH: cc-reliability-v2-20260821] B2 §1 分类持久化 ──
+
+def test_execute_persists_outcome_artifact_to_repo():
+    """B2: backend 附带的 type=outcome artifact → tasks.outcome/outcome_reason。"""
+    out = SpawnOutput(
+        run_id="x", exit_code=0, stdout="部分成果",
+        artifacts=[
+            {"type": "trace", "num_turns": 11},
+            {
+                "type": "outcome", "outcome": "done_max_turns", "exit_code": 0,
+                "error_category": "max_turns_reached",
+                "reason": "error_max_turns 且有实质产出(num_turns=11) → done_max_turns（警告级，输出保留）",
+            },
+        ],
+    )
+    ex, repo, _, _ = _make(out=out)
+    ex.execute("hi")
+    rec = repo.list(limit=1)[0]
+    assert rec.status == "done"  # exit_code=0 → done；警告级不落 failed
+    assert rec.outcome == "done_max_turns"
+    assert "max_turns" in rec.outcome_reason
+
+
+def test_execute_without_outcome_artifact_keeps_null():
+    """B2 向后兼容：无 outcome artifact 的旧后端路径 → 两列 NULL 不报错。"""
+    ex, repo, _, _ = _make()
+    ex.execute("hi")
+    rec = repo.list(limit=1)[0]
+    assert rec.outcome is None and rec.outcome_reason is None

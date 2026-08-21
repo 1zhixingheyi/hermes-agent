@@ -139,6 +139,10 @@ class Executor:
         # 映射 SpawnOutput → repo status + result
         status = self._map_status(out)
         cost, tokens = self._extract_usage(out)
+        # [USER-PATCH: cc-reliability-v2-20260821] B2 §1 分类持久化：从 outcome
+        # artifact 取 classify_outcome 结果写入 tasks.outcome/outcome_reason。
+        # 无该 artifact 的后端/旧路径 → 两列保持 NULL（向后兼容）。
+        outcome_fields = self._extract_outcome(out)
         self._repo.update_result(
             run_id,
             exit_code=out.exit_code,
@@ -148,6 +152,8 @@ class Executor:
             cache_read_tokens=tokens["cache_read"],
             num_turns=self._extract_num_turns(out),
             cc_debug_log_path=self._extract_debug_log(out),
+            outcome=outcome_fields["outcome"],
+            outcome_reason=outcome_fields["reason"],
         )
         self._repo.update_status(run_id, status, error=out.error)
 
@@ -224,6 +230,16 @@ class Executor:
             if isinstance(a, dict) and a.get("type") == "cc_debug_log":
                 return a.get("path")
         return None
+
+    @staticmethod
+    def _extract_outcome(out: SpawnOutput) -> dict:
+        """[USER-PATCH: cc-reliability-v2-20260821] B2 从 artifacts 提取 §1 分类
+        结果（backend spawn 阶段 classify_outcome 附加的 type=outcome artifact）。
+        缺失时返回 {'outcome': None, 'reason': None}（向后兼容旧后端）。"""
+        for a in out.artifacts:
+            if isinstance(a, dict) and a.get("type") == "outcome":
+                return {"outcome": a.get("outcome"), "reason": a.get("reason")}
+        return {"outcome": None, "reason": None}
 
     @staticmethod
     def _extract_session_id(out: SpawnOutput) -> str | None:

@@ -126,3 +126,59 @@ def test_find_session_returns_none_when_no_match():
     repo = _new_repo()
     assert repo.find_session(backend="cc", conversation_id="x") is None
     assert repo.find_session(backend="cc", workdir="/y") is None
+
+
+# ── [USER-PATCH: cc-reliability-v2-20260821] B2 §1 分类持久化 ──
+
+def test_update_result_persists_outcome_and_reason():
+    """B2: outcome + outcome_reason 入库可查（AC-1-4）。"""
+    repo = _new_repo()
+    rid = repo.insert(run_id="r-out1", task="x", backend="claude_code")
+    repo.update_result(
+        rid, exit_code=0, cost_usd=0.5,
+        outcome="done_max_turns",
+        outcome_reason="error_max_turns 且有实质产出(num_turns=11) → done_max_turns（警告级，输出保留）",
+    )
+    rec = repo.get(rid)
+    assert rec.outcome == "done_max_turns"
+    assert "num_turns=11" in rec.outcome_reason
+
+
+def test_outcome_defaults_null_back_compat():
+    """B2 向后兼容：不传 outcome 的 update_result → 两列 NULL。"""
+    repo = _new_repo()
+    rid = repo.insert(run_id="r-out2", task="x", backend="claude_code")
+    repo.update_result(rid, exit_code=0)
+    rec = repo.get(rid)
+    assert rec.outcome is None and rec.outcome_reason is None
+
+
+def test_old_db_without_outcome_columns_migrates(tmp_path):
+    """B2 幂等迁移：旧库（无 outcome 列）打开时自动 ALTER 补列，旧数据不丢。"""
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE tasks (run_id TEXT PRIMARY KEY, backend TEXT NOT NULL, "
+        "task TEXT NOT NULL, workdir TEXT, status TEXT NOT NULL, pid INTEGER, "
+        "exit_code INTEGER, cost_usd REAL, input_tokens INTEGER DEFAULT 0, "
+        "output_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0, "
+        "num_turns INTEGER, error TEXT, cc_debug_log_path TEXT, "
+        "created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT)"
+    )
+    con.execute(
+        "INSERT INTO tasks(run_id, backend, task, status, exit_code, created_at) "
+        "VALUES('legacy-1', 'claude_code', '旧任务', 'done', 0, '2026-08-01 00:00:00')"
+    )
+    con.commit()
+    con.close()
+
+    repo = TaskRepository(db)
+    rec = repo.get("legacy-1")
+    assert rec is not None and rec.status == "done"  # 旧数据完好
+    assert rec.outcome is None  # 补列后旧行 outcome 为 NULL
+    # 迁移幂等：二次打开不重复 ALTER、可正常写入新列
+    repo.update_result("legacy-1", exit_code=0, outcome="success", outcome_reason="补录")
+    repo2 = TaskRepository(db)  # 二次打开触发幂等迁移路径
+    assert repo2.get("legacy-1").outcome == "success"
