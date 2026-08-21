@@ -24,10 +24,30 @@ STATES = (
     "timeout",      # 超时被 kill
     "aborted",      # 重启时孤儿回收（pid 已死）
     "budget_exceeded",  # 频率护栏拒绝（未 spawn）
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 R-2-1：429/1302 限流
+    # 失败不再静默落 failed——进 retry_pending 等 probe 调度器探测恢复后重派。
+    "retry_pending",    # 限流失败待重派（记 retry_provider + next_probe_at）
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 R-2-3：探测恢复后已重派
+    # 出新任务（新 run_id），本 attempt 的终态。
+    "redispatched",     # 已被探测调度器重派到新任务
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约与对账（§5.1）：
+    # 运行期 reconciler 落的新终态，与批次2 既有终态并集。
+    "interrupted_by_restart",  # 重启对账：不假装无损续跑，明确标记并通知
+    "expired",                 # 租约过期但 worker 进程仍活着（通知，不改写他人任务）
 )
-_TERMINAL = {"done", "failed", "timeout", "aborted", "budget_exceeded"}
-# 计入频率窗的状态（已真正发起 spawn 的）
-_SPAWNED = {"running", "done", "failed", "timeout", "aborted"}
+_TERMINAL = {
+    "done", "failed", "timeout", "aborted", "budget_exceeded", "redispatched",
+    "interrupted_by_restart", "expired",
+}
+# 计入频率窗的状态（已真正发起 spawn 的；retry_pending/redispatched 都 spawn 过）
+_SPAWNED = {
+    "running", "done", "failed", "timeout", "aborted", "retry_pending",
+    "redispatched", "interrupted_by_restart", "expired",
+}
+# [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：视为"有活跃 attempt"的状态
+# （F7 派发前 CAS 检查据此拒绝重复派发）。retry_pending 是"待重派"而非"执行中"，
+# 不阻塞重派；真正执行中的是 queued/running。
+ACTIVE_ATTEMPT_STATUSES = frozenset({"queued", "running"})
 
 
 @dataclass
@@ -59,6 +79,33 @@ class TaskRecord:
     # budget_exceeded）；outcome_reason=分类依据摘要。旧记录/旧库为 NULL。
     outcome: str | None = None
     outcome_reason: str | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §2 预检结果（A2）：
+    # JSON {ok,category,detail,status_code,model,provider,latency_ms,checked_at}，
+    # 四类失败 auth_401/model_mismatch_400/rate_limited_429/network_error。
+    precheck_result: dict | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 无进展观测（B1）：
+    # phase ∈ thinking/tool_running/waiting_provider/rate_limited/backoff/
+    # stalled_suspected（+终态 done/failed 等）；next_retry_at 为 429/1302
+    # 显式退避截止（B2：退避截止前不得触发无进展判定）。
+    last_event_at: str | None = None
+    last_progress_at: str | None = None
+    phase: str | None = None
+    next_retry_at: str | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 限流重派（C1）：
+    retry_provider: str | None = None
+    next_probe_at: str | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约 + §5.2 F7（§5.1）：
+    # attempt_id=本次派发的 attempt UUID；logical_task_id=逻辑任务键（F7 去重单位，
+    # 重派延续原值）；owner_instance_id=执行 worker 实例标识（Hermes 进程 UUID）；
+    # lease_expires_at=租约截止（UTC ISO）；fencing_token=单调递增 fence，防旧
+    # worker 复活覆盖（续租/写结果全 CAS）；attempt_started_at=本次 attempt 启动
+    # 时刻（reconciler 校验 PID 身份用，防 PID 复用误判）。
+    attempt_id: str | None = None
+    logical_task_id: str | None = None
+    owner_instance_id: str | None = None
+    lease_expires_at: str | None = None
+    fencing_token: int = 0
+    attempt_started_at: str | None = None
 
 
 def _now_iso() -> str:
@@ -151,6 +198,24 @@ class TaskRepository:
         # 机制（PRAGMA table_info 检查 + ALTER，重复执行无副作用，旧库向后兼容）。
         ("outcome", "ALTER TABLE tasks ADD COLUMN outcome TEXT"),
         ("outcome_reason", "ALTER TABLE tasks ADD COLUMN outcome_reason TEXT"),
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §2/§3/§4.3 七列同机制幂等补齐：
+        # precheck_result（A2 预检分类）、观测四列（B1/B2）、限流重派两列（C1）。
+        ("precheck_result", "ALTER TABLE tasks ADD COLUMN precheck_result TEXT"),
+        ("last_event_at", "ALTER TABLE tasks ADD COLUMN last_event_at TEXT"),
+        ("last_progress_at", "ALTER TABLE tasks ADD COLUMN last_progress_at TEXT"),
+        ("phase", "ALTER TABLE tasks ADD COLUMN phase TEXT"),
+        ("next_retry_at", "ALTER TABLE tasks ADD COLUMN next_retry_at TEXT"),
+        ("retry_provider", "ALTER TABLE tasks ADD COLUMN retry_provider TEXT"),
+        ("next_probe_at", "ALTER TABLE tasks ADD COLUMN next_probe_at TEXT"),
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4/§5.2 六列同机制幂等补齐：
+        # attempt_id/logical_task_id/owner_instance_id/lease_expires_at/attempt_started_at
+        # （TEXT）+ fencing_token（INTEGER，默认 0）。
+        ("attempt_id", "ALTER TABLE tasks ADD COLUMN attempt_id TEXT"),
+        ("logical_task_id", "ALTER TABLE tasks ADD COLUMN logical_task_id TEXT"),
+        ("owner_instance_id", "ALTER TABLE tasks ADD COLUMN owner_instance_id TEXT"),
+        ("lease_expires_at", "ALTER TABLE tasks ADD COLUMN lease_expires_at TEXT"),
+        ("attempt_started_at", "ALTER TABLE tasks ADD COLUMN attempt_started_at TEXT"),
+        ("fencing_token", "ALTER TABLE tasks ADD COLUMN fencing_token INTEGER DEFAULT 0"),
     )
 
     def _ensure_trace_columns(self, c: sqlite3.Connection) -> None:
@@ -187,10 +252,35 @@ class TaskRepository:
                     project_canonical TEXT,
                     trace_context TEXT,
                     outcome TEXT,
-                    outcome_reason TEXT
+                    outcome_reason TEXT,
+                    precheck_result TEXT,
+                    last_event_at TEXT,
+                    last_progress_at TEXT,
+                    phase TEXT,
+                    next_retry_at TEXT,
+                    retry_provider TEXT,
+                    next_probe_at TEXT,
+                    attempt_id TEXT,
+                    logical_task_id TEXT,
+                    owner_instance_id TEXT,
+                    lease_expires_at TEXT,
+                    attempt_started_at TEXT,
+                    fencing_token INTEGER DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+                -- [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 R-2-6 全链路
+                -- 事件表：probe_ok/probe_fail/redispatched/abandoned（+ stalled_suspected/
+                -- retry_pending/precheck_failed）。验收 AC-2-4 直接对它做时间差计算。
+                CREATE TABLE IF NOT EXISTS task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_task_events_run ON task_events(run_id);
+                CREATE INDEX IF NOT EXISTS idx_task_events_type ON task_events(event_type, created_at);
                 CREATE TABLE IF NOT EXISTS sessions (
                     conversation_id TEXT NOT NULL DEFAULT '',
                     workdir TEXT NOT NULL DEFAULT '',
@@ -202,6 +292,14 @@ class TaskRepository:
                 """
             )
             self._ensure_trace_columns(c)
+            # [USER-PATCH: cc-reliability-v2-20260821] 批次3 F7：逻辑任务索引
+            # （重派去重按 logical_task_id 查最新 attempt）。
+            # Why: 必须在 _ensure_trace_columns 之后建——旧库缺 logical_task_id
+            # 列时，先建索引会 OperationalError；补列后再建对旧/新库都成立。
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_logical "
+                "ON tasks(logical_task_id, created_at)"
+            )
 
     # [USER-PATCH: p5-trace-context-20260819] SCHEMA-20260819-001 §4：
     # 派发时携带追溯上下文写入 agent_tasks 新列（requirement_refs/project_canonical/
@@ -263,7 +361,12 @@ class TaskRepository:
     def update_status(
         self, run_id: str, status: str,
         *, pid: int | None = None, error: str | None = None,
-    ) -> None:
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 fencing：调用方持当前
+        # fencing_token 时，UPDATE 带 `AND fencing_token=?` —— 旧 worker 复活用旧
+        # token 写终态会被拒（AC-F7-4 幂等产出：不覆盖新 attempt 状态）。返回
+        # rowcount>0 表示写入生效；expected_fence=None 时行为与旧版一致。
+        expected_fence: int | None = None,
+    ) -> bool:
         sets: list[str] = ["status = ?"]
         args: list[Any] = [status]
         if status == "running":
@@ -280,8 +383,15 @@ class TaskRepository:
             sets.append("error = ?")
             args.append(error)
         args.append(run_id)
+        fence_sql = ""
+        if expected_fence is not None:
+            fence_sql = " AND fencing_token=?"
+            args.append(expected_fence)
         with self._conn() as c:
-            c.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE run_id=?", args)
+            cur = c.execute(
+                f"UPDATE tasks SET {', '.join(sets)} WHERE run_id=?" + fence_sql, args
+            )
+            ok = cur.rowcount > 0
         # [USER-PATCH: ops-pg-dual-write-20260805] PG 镜像（sets 内 ? 改 %s）
         pg_sets = [s.replace("?", "%s") for s in sets]
         self._pg_execute(
@@ -289,6 +399,7 @@ class TaskRepository:
             tuple(args),
             context=f"update_status run_id={run_id}",  # [USER-PATCH: codex-review-d234-20260820]
         )
+        return ok
 
     def update_result(
         self, run_id: str, *, exit_code: int, cost_usd: float | None = None,
@@ -300,16 +411,25 @@ class TaskRepository:
         # 先落 SQLite 权威源；PG 列迁移列批次2 前置项。
         outcome: str | None = None,
         outcome_reason: str | None = None,
-    ) -> None:
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 fencing：带 expected_fence
+        # 时结果写入受 fence 守卫（AC-F7-4：旧 worker 复活不得覆盖新 attempt 正文）。
+        expected_fence: int | None = None,
+    ) -> bool:
+        fence_sql = ""
+        args: list[Any] = [exit_code, cost_usd, input_tokens, output_tokens,
+                           cache_read_tokens, num_turns, cc_debug_log_path,
+                           outcome, outcome_reason, run_id]
+        if expected_fence is not None:
+            fence_sql = " AND fencing_token=?"
+            args.append(expected_fence)
         with self._conn() as c:
-            c.execute(
+            cur = c.execute(
                 "UPDATE tasks SET exit_code=?, cost_usd=?, input_tokens=?, "
                 "output_tokens=?, cache_read_tokens=?, num_turns=?, cc_debug_log_path=?, "
-                "outcome=?, outcome_reason=? WHERE run_id=?",
-                (exit_code, cost_usd, input_tokens, output_tokens,
-                 cache_read_tokens, num_turns, cc_debug_log_path,
-                 outcome, outcome_reason, run_id),
+                "outcome=?, outcome_reason=? WHERE run_id=?" + fence_sql,
+                args,
             )
+            ok = cur.rowcount > 0
         # [USER-PATCH: ops-pg-dual-write-20260805] PG 镜像
         self._pg_execute(
             "UPDATE agent_tasks SET exit_code=%s, cost_usd=%s, input_tokens=%s, "
@@ -319,6 +439,7 @@ class TaskRepository:
              cache_read_tokens, num_turns, cc_debug_log_path, run_id),
             context=f"update_result run_id={run_id}",  # [USER-PATCH: codex-review-d234-20260820]
         )
+        return ok
 
     def window_sum(self, *, field: str, since: str) -> float:
         """自 since(UTC ISO) 以来某字段的累计和。
@@ -343,6 +464,241 @@ class TaskRepository:
         with self._conn() as c:
             row = c.execute(sql, (since,)).fetchone()
         return float(row[0]) if row else 0.0
+
+    # ── [USER-PATCH: cc-reliability-v2-20260821] 批次2：预检/观测/重派持久化 ──
+
+    def set_precheck(self, run_id: str, result: dict) -> None:
+        """A2: 预检结果（JSON dict）写入 tasks.precheck_result。"""
+        import json as _json
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET precheck_result=? WHERE run_id=?",
+                (_json.dumps(result, ensure_ascii=False), run_id),
+            )
+
+    def update_progress(
+        self, run_id: str, *,
+        phase: str | None = None,
+        last_event_at: str | None = None,
+        last_progress_at: str | None = None,
+        next_retry_at: str | None = ...,
+        clear_next_retry: bool = False,
+    ) -> None:
+        """B1/B2: 观测列部分更新（None 字段不动；next_retry_at 用哨兵区分"不改"
+        与"清空"——clear_next_retry=True 时置 NULL）。"""
+        sets, args = [], []
+        if phase is not None:
+            sets.append("phase=?"); args.append(phase)
+        if last_event_at is not None:
+            sets.append("last_event_at=?"); args.append(last_event_at)
+        if last_progress_at is not None:
+            sets.append("last_progress_at=?"); args.append(last_progress_at)
+        if clear_next_retry:
+            sets.append("next_retry_at=NULL")
+        elif next_retry_at is not ...:
+            sets.append("next_retry_at=?"); args.append(next_retry_at)
+        if not sets:
+            return
+        args.append(run_id)
+        with self._conn() as c:
+            c.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE run_id=?", args)
+
+    def set_retry_pending(self, run_id: str, *, provider: str, next_probe_at: str) -> None:
+        """C1/R-2-1: 限流失败 → retry_pending（记 provider + 首次 next_probe_at）。
+        非终态：finished_at 不写，等重派/放弃时再落。executor 终态映射处调用
+        （status 已由 update_status 置为 retry_pending，这里补 provider/探测列）。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET retry_provider=?, next_probe_at=?, phase='rate_limited' "
+                "WHERE run_id=? AND status='retry_pending'",
+                (provider, next_probe_at, run_id),
+            )
+
+    def push_next_probe(self, run_id: str, next_probe_at: str) -> None:
+        """探测失败后顺延下一次探测时刻（仍 retry_pending 的任务）。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET next_probe_at=?, phase='backoff' "
+                "WHERE run_id=? AND status='retry_pending'",
+                (next_probe_at, run_id),
+            )
+
+    def claim_for_redispatch(self, run_id: str) -> bool:
+        """C3: 重派前 CAS 认领——仅当仍处 retry_pending 时置 redispatched。
+        rowcount=1 表示认领成功（at-most-once，防止与手动重派双跑的基本护栏；
+        完整 F7 统一派发入口在批次3）。"""
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE tasks SET status='redispatched', next_probe_at=NULL, "
+                "finished_at=? WHERE run_id=? AND status='retry_pending'",
+                (_now_iso(), run_id),
+            )
+            return cur.rowcount == 1
+
+    def list_retry_pending(self) -> list[TaskRecord]:
+        """C2: 待探测任务（探测调度器按 provider 聚合）。"""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM tasks WHERE status='retry_pending' ORDER BY created_at"
+            ).fetchall()
+        return [_row_to_record(r) for r in rows]
+
+    def abandon_retry(self, run_id: str, *, error: str) -> None:
+        """C4/R-2-5: 探测超时上限 → 放弃（落终态 failed，error 说明人工决策）。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET status='failed', error=?, finished_at=?, "
+                "next_probe_at=NULL WHERE run_id=? AND status='retry_pending'",
+                (error, _now_iso(), run_id),
+            )
+
+    # ── [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约 / §5.2 F7 ──
+
+    def start_attempt(
+        self, run_id: str, *,
+        logical_task_id: str,
+        attempt_id: str,
+        owner_instance_id: str,
+        lease_expires_at: str,
+    ) -> int:
+        """§4: 在 running 任务上写 attempt 元数据 + 初始租约 + fence=1。
+
+        executor 在 guard reserve（标 running）后调用。返回初始 fencing_token。
+        Why rowcount 校验：UPDATE 未命中（任务不在 running——被并发终态化/认领）
+        时若仍返回 fence=1，调用方会拿假 fence 写结果全部被拒；这里直接抛错，
+        executor 捕获后降级为无租约旧路径（不阻断执行）。
+        """
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE tasks SET attempt_id=?, logical_task_id=?, "
+                "owner_instance_id=?, lease_expires_at=?, attempt_started_at=?, "
+                "fencing_token=1 WHERE run_id=? AND status='running'",
+                (attempt_id, logical_task_id, owner_instance_id,
+                 lease_expires_at, _now_iso(), run_id),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError(
+                    f"start_attempt 未命中 running 任务 run_id={run_id} "
+                    f"(rowcount={cur.rowcount})"
+                )
+        return 1
+
+    def renew_lease(
+        self, run_id: str, *, owner_instance_id: str, expected_fence: int,
+        new_lease_expires_at: str,
+    ) -> int | None:
+        """§4: 续租（全 CAS）——仅 owner 且 fence 匹配时续期，fencing_token+1。
+
+        旧 worker（fence 已被接管方递增）续租被拒返回 None。成功返回新 fence。
+        """
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE tasks SET lease_expires_at=?, fencing_token=fencing_token+1 "
+                "WHERE run_id=? AND owner_instance_id=? AND fencing_token=?",
+                (new_lease_expires_at, run_id, owner_instance_id, expected_fence),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = c.execute("SELECT fencing_token FROM tasks WHERE run_id=?", (run_id,)).fetchone()
+            return int(row[0]) if row else None
+
+    def find_latest_by_logical(self, logical_task_id: str) -> TaskRecord | None:
+        """§5.2 F7: 按逻辑任务取最新 attempt（F7 去重检查的基准）。"""
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT * FROM tasks WHERE logical_task_id=? ORDER BY created_at DESC, "
+                "rowid DESC LIMIT 1", (logical_task_id,),
+            ).fetchone()
+        return _row_to_record(row) if row else None
+
+    def has_active_attempt(self, logical_task_id: str) -> bool:
+        """§5.2 F7: 该逻辑任务是否存在活跃 attempt（queued/running/retry_pending）。"""
+        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        with self._conn() as c:
+            row = c.execute(
+                f"SELECT 1 FROM tasks WHERE logical_task_id=? AND status IN ({placeholders}) "
+                "LIMIT 1", (logical_task_id, *ACTIVE_ATTEMPT_STATUSES),
+            ).fetchone()
+        return row is not None
+
+    def reject_redispatch(
+        self, *, logical_task_id: str, source: str, detail: str = "",
+    ) -> TaskRecord | None:
+        """§5.2 R-F7-2/AC-F7-3: 拒绝重复派发——只记录事件（含活跃 attempt 信息）
+        并返回当前活跃 attempt（供调用方通知 Hermes）。不改变任何任务状态。"""
+        active = self.find_latest_by_logical(logical_task_id)
+        if active is not None:
+            self.add_event(active.run_id, "retry_rejected", {
+                "trigger": source,
+                "attempt_id": active.attempt_id,
+                "attempt_status": active.status,
+                "attempt_started_at": active.attempt_started_at,
+                "detail": detail[:300],
+            })
+        return active
+
+    def mark_expired(self, run_id: str, *, detail: str) -> None:
+        """§4 reconciler: 租约过期且 worker 进程仍活着 → 标 expired（终态）。
+        只标记+通知，不 kill、不改写他人任务。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET status='expired', error=?, finished_at=? "
+                "WHERE run_id=? AND status='running'",
+                (detail, _now_iso(), run_id),
+            )
+
+    def mark_interrupted_by_restart(self, run_id: str, *, detail: str) -> None:
+        """§4 重启对账: 不假装无损续跑——running 任务标 interrupted_by_restart 并通知。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET status='interrupted_by_restart', error=?, finished_at=? "
+                "WHERE run_id=? AND status='running'",
+                (detail, _now_iso(), run_id),
+            )
+
+    # ── 事件表（C5/R-2-6：probe_ok/probe_fail/redispatched/abandoned 等）──
+
+    def add_event(self, run_id: str, event_type: str, payload: dict | None = None) -> None:
+        import json as _json
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO task_events(run_id, event_type, payload, created_at) "
+                "VALUES(?, ?, ?, ?)",
+                (run_id, event_type,
+                 _json.dumps(payload, ensure_ascii=False) if payload else None,
+                 _now_iso()),
+            )
+
+    def list_events(
+        self, *, run_id: str | None = None, event_type: str | None = None,
+        since: str | None = None, limit: int = 500,
+    ) -> list[dict]:
+        """C5/AC-2-4: 事件查询（按 run/类型/时间过滤，旧→新）。payload 解析回 dict。"""
+        import json as _json
+        sql = "SELECT * FROM task_events WHERE 1=1"
+        args: list[Any] = []
+        if run_id is not None:
+            sql += " AND run_id=?"; args.append(run_id)
+        if event_type is not None:
+            sql += " AND event_type=?"; args.append(event_type)
+        if since is not None:
+            sql += " AND created_at>=?"; args.append(since)
+        sql += " ORDER BY id ASC LIMIT ?"; args.append(limit)
+        with self._conn() as c:
+            rows = c.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            payload = None
+            if r["payload"]:
+                try:
+                    payload = _json.loads(r["payload"])
+                except (TypeError, ValueError):
+                    payload = None
+            out.append({
+                "id": r["id"], "run_id": r["run_id"], "event_type": r["event_type"],
+                "payload": payload, "created_at": r["created_at"],
+            })
+        return out
 
     def find_session(self, *, backend: str, conversation_id: str | None = None,
                      workdir: str | None = None) -> str | None:
@@ -409,6 +765,11 @@ def _row_to_record(row: sqlite3.Row) -> TaskRecord:
         except (TypeError, ValueError):
             return default
 
+    def _col(name: str) -> Any:
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 keys() 防御读新列（与
+        # outcome 同模式：幂等迁移保证列必在，防御仅兜底极端场景）。
+        return row[name] if name in row.keys() else None
+
     return TaskRecord(
         run_id=row["run_id"], backend=row["backend"], task=row["task"],
         status=row["status"], workdir=row["workdir"], pid=row["pid"],
@@ -427,4 +788,19 @@ def _row_to_record(row: sqlite3.Row) -> TaskRecord:
         # 的幂等迁移保证列必在；keys() 防御仅兜底极端场景（外部并发降级表结构）。
         outcome=row["outcome"] if "outcome" in row.keys() else None,
         outcome_reason=row["outcome_reason"] if "outcome_reason" in row.keys() else None,
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 读回预检/观测/重派列
+        precheck_result=_load_json(_col("precheck_result"), None),
+        last_event_at=_col("last_event_at"),
+        last_progress_at=_col("last_progress_at"),
+        phase=_col("phase"),
+        next_retry_at=_col("next_retry_at"),
+        retry_provider=_col("retry_provider"),
+        next_probe_at=_col("next_probe_at"),
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约/F7 列
+        attempt_id=_col("attempt_id"),
+        logical_task_id=_col("logical_task_id"),
+        owner_instance_id=_col("owner_instance_id"),
+        lease_expires_at=_col("lease_expires_at"),
+        attempt_started_at=_col("attempt_started_at"),
+        fencing_token=int(_col("fencing_token") or 0),
     )

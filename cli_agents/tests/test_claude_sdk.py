@@ -795,3 +795,106 @@ def test_spawn_real_ok():
     assert result.exit_code == 0
     assert len(result.stdout) > 0
     assert result.artifacts[0]["session_id"]  # 有 session_id
+
+
+# ── [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3：on_event 观测回调 ──
+
+def test_phase_of_message_mapping():
+    """B1: SDK 消息 → phase 词汇表映射。"""
+    from collections import namedtuple
+    Block = namedtuple("Block", ["type", "name", "input"])
+
+    tool_msg = MagicMock()
+    tool_msg.content = [Block("text", None, {}), Block("tool_use", "Write", {"file_path": "/x"})]
+    assert ClaudeSDKBackend._phase_of_message(tool_msg) == "tool_running"
+
+    text_msg = MagicMock()
+    text_msg.content = [Block("text", None, {})]
+    assert ClaudeSDKBackend._phase_of_message(text_msg) == "thinking"
+
+    class NoContent:
+        pass
+
+    assert ClaudeSDKBackend._phase_of_message(NoContent()) == "waiting_provider"
+
+
+def test_async_query_emits_phase_events():
+    """B1: 消息流每条消息回调一次 phase 事件（executor ProgressTracker 入口）。"""
+    from collections import namedtuple
+    Block = namedtuple("Block", ["type", "name", "input"])
+
+    class AssistantText:
+        content = [Block("text", None, {})]
+
+    class AssistantTool:
+        content = [Block("tool_use", "Bash", {"command": "ls"})]
+
+    class ResultMsg:
+        result = "done"
+        session_id = "sid-ev"
+        usage = {}
+        total_cost_usd = 0.0
+        num_turns = 2
+        is_error = False
+        subtype = "success"
+        errors = []
+        api_error_status = None
+        stop_reason = None
+
+    class FakeClient:
+        async def query(self, task, session_id=None):
+            pass
+
+        async def receive_response(self):
+            yield AssistantText()
+            yield AssistantTool()
+            yield ResultMsg()
+
+    b = ClaudeSDKBackend()
+    b._client = FakeClient()
+    events: list = []
+
+    result = asyncio.run(b._async_query("任务", session_id=None, on_event=events.append))
+    assert result["result_text"] == "done"
+    assert [e["phase"] for e in events] == ["thinking", "tool_running", "waiting_provider"]
+
+
+def test_spawn_429_backoff_emits_next_retry_at(monkeypatch):
+    """B2: 429 退避路径经 on_event 记 next_retry_at（线性退避 30/60/90s）。"""
+    from cli_agents.progress import parse_ts
+
+    b = ClaudeSDKBackend()
+    events: list = []
+
+    async def boom(task, sid, **kw):
+        raise RuntimeError("HTTP 429 too many requests")
+
+    monkeypatch.setattr(b, "_rate_limit_sleep", lambda attempt: None)  # 不真睡
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_async_query", side_effect=boom):
+        out = b.spawn("t", timeout=5, on_event=events.append)
+
+    assert out.exit_code == -1 and "429" in out.error
+    rl = [e for e in events if e.get("phase") == "rate_limited"]
+    assert len(rl) == 3  # 3 次重试各发一次退避事件
+    stamps = [parse_ts(e["next_retry_at"]) for e in rl]
+    assert all(stamps) and stamps == sorted(stamps)  # 退避截止单调递增
+
+
+def test_spawn_without_on_event_forwards_no_kwarg():
+    """兼容：无 on_event 时不向 _async_query 转发该 kwarg（旧桩签名可用）。"""
+    b = ClaudeSDKBackend()
+    seen: dict = {}
+
+    async def fake_query(task, sid):  # 故意不含 **kw / on_event
+        seen["args"] = (task, sid)
+        return {
+            "result_text": "done", "session_id": "s1", "usage": {},
+            "cost": 0.0, "num_turns": 1, "actions": [],
+        }
+
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_async_query", side_effect=fake_query):
+        result = b.spawn("兼容检查", timeout=10)
+    assert result.exit_code == 0
+    assert seen["args"] == ("兼容检查", None)

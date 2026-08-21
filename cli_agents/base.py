@@ -58,6 +58,10 @@ class BackendBase(ABC):
         session_id: str | None = None,  # [USER-PATCH: cc-session-resume-20260704]
         force_new: bool = False,  # [N009: force-new-fix-20260705] 强制断开旧 client 开新对话（conversation_id='__new__'）
         on_pid: Callable[[int], None] | None = None,  # [P0-2] backend Popen 后回调，executor 即刻存 pid 供 reaper
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 观测回调：backend
+        # 每收到一条消息/进入一次 429 退避，回调 {"phase": ...} 事件 dict
+        # （thinking/tool_running/rate_limited+next_retry_at）。None=不观测。
+        on_event: Callable[[dict], None] | None = None,
     ) -> SpawnOutput:
         """启动后端执行。
 

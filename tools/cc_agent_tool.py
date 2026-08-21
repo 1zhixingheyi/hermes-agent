@@ -36,6 +36,19 @@ _guard = None
 _trace = None
 _backend_registry = None
 _executors: dict[tuple[str, str | None, str], Any] = {}
+# [USER-PATCH: cc-reliability-v2-20260821] 批次2 可靠性设施（懒加载，与 infra 同生命周期）：
+# _precheck=§2 真实预检门；_retry_policy=§4.3 限流重派策略；_stall_monitor=§3
+# 无进展观测 daemon；_probe_scheduler=§4.3 探测重派 daemon。
+_precheck = None
+_retry_policy = None
+_stall_monitor = None
+_probe_scheduler = None
+# [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4/§5.2：租约 + reconciler +
+# F7 统一重派门（进程实例身份 owner_instance_id 每进程唯一）。
+_owner_instance_id = None
+_lease = None
+_reconciler = None
+_redispatch_gate = None
 
 
 def _ensure_infra() -> None:
@@ -70,6 +83,63 @@ def _ensure_infra() -> None:
         logger.info("cc_agent_tool: infra ready (default_backend=%s)", _config.default_backend)
         # [N011: idle-reaper-20260705] 启动空闲进程清理 daemon（幂等，只启动一次）
         _start_idle_reaper()
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 可靠性设施接线：
+        # 预检门（§2）+ 限流重派策略（§4.3）+ 观测/探测 daemon（§3/§4.3）。
+        global _precheck, _retry_policy
+        if _config.precheck_enabled:
+            from cli_agents.precheck import ProviderPrechecker
+            _precheck = ProviderPrechecker(
+                timeout_s=_config.precheck_timeout_s,
+                cache_ttl_s=_config.precheck_cache_ttl_s,
+            )
+            logger.info(
+                "cc_agent_tool: precheck ready (timeout=%.0fs cache_ttl=%.0fs)",
+                _config.precheck_timeout_s, _config.precheck_cache_ttl_s,
+            )
+        if _config.retry_enabled:
+            from cli_agents.retry_probe import RetryPolicy
+            _retry_policy = RetryPolicy(
+                provider_fn=(
+                    _precheck.provider_label if _precheck is not None
+                    else (lambda: "unknown")
+                ),
+                probe_interval_s=_config.retry_probe_interval_s,
+            )
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：进程实例身份 + 租约 +
+        # 运行期 reconciler。owner_instance_id 每进程唯一（重启即新身份——
+        # 旧进程遗留的 running 任务由重启对账收口，见 reconcile_restart）。
+        import uuid as _uuid_mod
+        _owner_instance_id = f"inst-{_uuid_mod.uuid4().hex[:12]}"
+        from cli_agents.lease import LeaseManager
+        _lease = LeaseManager(_repo)
+        from cli_agents.reconciler import Reconciler
+        _reconciler = Reconciler(
+            _repo, _lease,
+            notify_fn=_alert_feishu,  # B3 同款通知钩子（复用现有设施）
+        )
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：统一重派门
+        # （手动/cron(probe) 两路共用 dispatch()，CAS 去重）。真正派发动作复用
+        # _redispatch_cc_task（同一执行路径），gate 只做守门 + 记录。
+        from cli_agents.redispatch import RedispatchGate
+        _redispatch_gate = RedispatchGate(
+            _repo,
+            dispatch_fn=_redispatch_cc_task,
+            notify_fn=_alert_feishu,
+        )
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：重启对账——新进程
+        # 身份下，所有非本实例的 running 任务都是"被重启打断"，明确标记
+        # interrupted_by_restart + 通知（不假装无损续跑，不 kill——kill 留给
+        # 部署/人工）。幂等：终态任务不受影响。
+        try:
+            n = _reconciler.reconcile_restart(exclude_owner=_owner_instance_id)
+            if n:
+                logger.info(
+                    "cc_agent_tool: 重启对账标记 %d 个 in-flight 任务 "
+                    "interrupted_by_restart", n,
+                )
+        except Exception as exc:  # noqa: BLE001 — 对账失败不阻断 infra 起来
+            logger.warning("cc_agent_tool: 重启对账失败: %s", exc)
+        _start_reliability_daemons()
 
 
 def _get_executor(
@@ -97,6 +167,15 @@ def _get_executor(
             _executors[key] = Executor(
                 backend=backend, repo=_repo, guard=_guard, trace=_trace,
                 default_timeout=_config.default_timeout_seconds,
+                # [USER-PATCH: cc-reliability-v2-20260821] 批次2：预检门 + 限流重派
+                # 策略（None 时回退旧行为，向后兼容）。
+                precheck=_precheck,
+                retry=_retry_policy,
+                # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：租约 +
+                # 进程实例身份（fencing/续租）；reconciler 供重启对账入口。
+                owner_instance_id=_owner_instance_id,
+                lease=_lease,
+                reconciler=_reconciler,
             )
             logger.info(
                 "cc_agent_tool: executor ready backend=%s workdir=%s conversation_scope=%s",
@@ -108,12 +187,213 @@ def _get_executor(
 def _close_all() -> None:
     """进程退出时关闭所有常驻 backend（SDK 等）。"""
     global _backend_registry, _executors
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2：先停观测/探测 daemon；
+    # 批次3 §4：再停运行期 reconciler daemon。
+    if _stall_monitor is not None:
+        try:
+            _stall_monitor.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("stall monitor stop error: %s", exc)
+    if _probe_scheduler is not None:
+        try:
+            _probe_scheduler.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("probe scheduler stop error: %s", exc)
+    if _reconciler is not None:
+        try:
+            _reconciler.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("reconciler stop error: %s", exc)
     if _backend_registry is not None:
         try:
             _backend_registry.close()
         except Exception as exc:  # noqa: BLE001
             logger.warning("cc_agent_tool close error: %s", exc)
     _executors.clear()
+
+
+# ── [USER-PATCH: cc-reliability-v2-20260821] 批次2：告警钩子 + 重派 + daemon ──
+
+def _alert_feishu(text: str) -> None:
+    """B3/C4 告警钩子：复用 Hermes 现有通知设施（cron 同款 feishu 投递路径：
+    tools.send_message_tool._send_to_platform + gateway config 的 home channel），
+    不新建通道。独立线程 + 独立事件循环，绝不阻塞调用方（观测/探测 daemon）。
+
+    声明：发往 Feishu 的消息经 lark-oapi（现有依赖）；未配置 home channel 时
+    降级为日志（不报错——告警通道缺失不应拖垮可靠性设施本身）。
+    """
+    def _run() -> None:
+        try:
+            import asyncio
+
+            async def _send() -> None:
+                import os as _os
+                from tools.send_message_tool import _send_to_platform
+                from gateway.config import load_gateway_config, Platform
+                cfg = load_gateway_config()
+                pconfig = cfg.platforms.get(Platform.FEISHU)
+                home = getattr(pconfig, "home_channel", None) if pconfig else None
+                chat_id = (getattr(home, "chat_id", None) if home else None) \
+                    or _os.getenv("FEISHU_HOME_CHANNEL")
+                if pconfig is None or not chat_id:
+                    logger.warning("cc 可靠性告警无投递目标（feishu 未配置）: %s", text[:160])
+                    return
+                result = await _send_to_platform(Platform.FEISHU, pconfig, chat_id, text)
+                if isinstance(result, dict) and result.get("error"):
+                    logger.warning("cc 可靠性告警发送失败: %s", result["error"])
+                else:
+                    logger.info("cc 可靠性告警已投递 chat_id=%s", chat_id)
+
+            asyncio.run(_send())
+        except Exception as exc:  # noqa: BLE001 — 告警失败只留日志
+            logger.warning("cc 可靠性告警异常: %s", exc)
+
+    threading.Thread(target=_run, daemon=True, name="cc-reliability-alert").start()
+
+
+def _redispatch_cc_task(record) -> None:
+    """C3/R-2-3 重派动作：探测恢复后把原任务重新走后台派发路径。
+
+    在 RetryProbeScheduler 的后台线程池里被调（不占探测循环、不占 Gateway），
+    再经 dispatch_async_delegation 提交到 Hermes async daemon（与
+    _dispatch_background 同一条后台执行 + 完成通知链路；session_key 无上下文
+    时回退 "default"，与 cron 场景一致）。executor.execute 会建新 run_id 任务行
+    （旧 attempt 已 CAS 置 redispatched，产出各归各行）。
+
+    批次2 边界：跨进程双派防护是批次3 F7（统一 redispat 入口 + 全局 CAS）；
+    本批保证单进程内 claim_for_redispatch 的 at-most-once。
+    """
+    try:
+        ex = _get_executor(record.backend, record.workdir, None)
+        name = record.backend or _config.default_backend
+        lock = _backend_registry.get_lock(name, record.workdir, None)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("redispatch: executor 解析失败 run_id=%s: %s", record.run_id, exc)
+        if _repo is not None:
+            _repo.add_event(record.run_id, "redispatch_error", {"error": str(exc)[:300]})
+        return
+
+    task_text = record.task
+    workdir = record.workdir
+    old_run_id = record.run_id
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：重派延续逻辑任务键
+    # ——新 attempt 与旧 attempt 同 logical_task_id，供统一派发门去重。
+    logical_task_id = getattr(record, "logical_task_id", None) or old_run_id
+
+    def _runner() -> dict:
+        try:
+            with lock:
+                out = ex.execute(
+                    task_text, workdir=workdir,
+                    conversation_id="__new__",  # 重试开新会话（旧 attempt 上下文不续）
+                    use_default_timeout=False,  # 后台不限时（与 _dispatch_background 一致）
+                    logical_task_id=logical_task_id,  # [USER-PATCH: cc-reliability-v2-20260821] 批次3 F7
+                )
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+            logger.exception("redispatch _runner crashed")
+            return {
+                "status": "error", "run_id": old_run_id, "exit_code": -1,
+                "error": f"redispatch crashed: {type(exc).__name__}: {exc}",
+                "summary": traceback.format_exc()[-500:],
+                "api_calls": None, "duration_seconds": None,
+            }
+        return {
+            "status": "completed" if (out.exit_code == 0 and not out.error) else "error",
+            "run_id": out.run_id,
+            "redispatch_of": old_run_id,
+            "exit_code": out.exit_code,
+            "stdout": out.stdout,
+            "error": out.error,
+            "summary": (out.stdout or out.error or "")[:500],
+            "api_calls": None,
+            "duration_seconds": None,
+            "actions": [],
+        }
+
+    try:
+        from tools.async_delegation import dispatch_async_delegation
+        from tools.approval import get_current_session_key
+        session_key = get_current_session_key()  # 无会话上下文 → "default"
+    except ImportError as exc:
+        # 退路：async_delegation 不可用时直接在调度器线程池跑（仍是后台线程）
+        logger.warning("redispatch 退路（无 async_delegation: %s）——线程池直跑", exc)
+        _runner()
+        return
+
+    result = dispatch_async_delegation(
+        goal=f"CC 限流恢复重派: {task_text[:80]}",
+        context=workdir,
+        toolsets=None,
+        role="leaf",
+        model=None,
+        session_key=session_key,
+        runner=_runner,
+        interrupt_fn=None,
+    )
+    if isinstance(result, dict) and result.get("status") == "rejected":
+        logger.error("redispatch 被拒（容量满）: %s", result.get("error"))
+        if _repo is not None:
+            _repo.add_event(old_run_id, "redispatch_error",
+                            {"error": str(result.get("error"))[:300]})
+
+
+# [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：统一派发门封装。
+# 手动（cc_agent_redispatch 工具）与 cron/probe（RetryProbeScheduler 到点重派）
+# 都必须经 _redispatch_via_gate → RedispatchGate.dispatch——已有 running/pending
+# 有效 attempt 时拒绝重复派发（只记录 retry_rejected + 按来源决定是否通知），
+# 不再各自为政。dispatch_fn 即 _redispatch_cc_task（同一执行路径）。
+def _redispatch_via_gate(record, source: str) -> dict:
+    """F7 统一入口包装：probe/cron 定时重派与手动重派共用。"""
+    if _redispatch_gate is None:
+        # 防御：gate 未初始化（异常场景）——直接执行旧路径并记录。
+        logger.warning("F7 gate 未初始化，退回直派路径 run_id=%s", record.run_id)
+        _redispatch_cc_task(record)
+        return {"status": "dispatched", "logical_task_id": record.run_id,
+                "source": source, "degraded": True}
+    logical = getattr(record, "logical_task_id", None) or record.run_id
+    return _redispatch_gate.dispatch(
+        logical_task_id=logical, source=source, payload=record,
+    )
+
+
+def _start_reliability_daemons() -> None:
+    """启动 §3 观测 daemon + §4.3 探测重派 daemon（幂等，只启动一次）。
+
+    测试注意：daemon 只在生产 infra（_ensure_infra）里起；单测直接构造
+    StallMonitor/RetryProbeScheduler 并调 scan_once()，不起线程。
+    """
+    global _stall_monitor, _probe_scheduler
+    if _stall_monitor is not None or _probe_scheduler is not None:
+        return
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：运行期 reconciler daemon
+    # （PID 身份失效连续 2 次确认落终态；租约过期标 expired 只通知不 kill）。
+    if _reconciler is not None:
+        _reconciler.start()
+    from cli_agents.progress import StallMonitor
+    _stall_monitor = StallMonitor(
+        _repo,
+        stall_threshold_s=_config.cc_progress_stall_threshold_s,
+        scan_interval_s=_config.cc_progress_scan_interval_s,
+        auto_cancel=_config.cc_progress_auto_cancel,  # B4 默认 OFF
+        notify_fn=_alert_feishu,  # B3 复用现有通知设施
+    )
+    _stall_monitor.start()
+    if _config.retry_enabled and _precheck is not None:
+        from cli_agents.retry_probe import RetryProbeScheduler
+        from cli_agents.redispatch import SOURCE_PROBE
+        _probe_scheduler = RetryProbeScheduler(
+            _repo, _precheck,
+            probe_interval_s=_config.retry_probe_interval_s,
+            success_required=_config.retry_success_required,
+            max_consecutive_failures=_config.retry_max_consecutive_failures,
+            max_probe_duration_s=_config.retry_max_probe_duration_s,
+            notify_fn=_alert_feishu,          # C4 升级告警/放弃通知
+            # [USER-PATCH: cc-reliability-v2-20260821] 批次3 F7：cron/probe 路径
+            # 改经统一派发门（与手动重派同一入口，CAS 去重）。
+            redispatch_fn=lambda rec: _redispatch_via_gate(rec, SOURCE_PROBE),
+        )
+        _probe_scheduler.start()
 
 
 # [N011: idle-reaper-20260705] daemon 每次扫描间隔（秒）。
@@ -726,4 +1006,55 @@ registry.register(
     handler=_handle_cc_agent_interrupt,
     check_fn=_check_cc_agent_available,
     emoji="⏹️",
+)
+
+
+# [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：手动重派工具——与
+# cron/probe 定时重派同一派发入口（RedispatchGate）。派发前 CAS 检查：该逻辑
+# 任务已有 running/pending 有效 attempt 时拒绝重复派发（返回活跃 attempt 信息
+# 供 Hermes 向用户澄清），只记录 retry_rejected 事件。
+CC_AGENT_REDISPATCH_SCHEMA = {
+    "description": (
+        "手动重派一个 CC 后端任务（按 run_id 定位原任务，同 logical_task_id "
+        "重建 attempt）。与 cron/probe 自动重派走同一派发入口：已有活跃 "
+        "attempt 在跑时会被拒绝并返回其信息（run_id/status/started_at）。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "run_id": {
+                "type": "string",
+                "description": "原任务 run_id（重派目标，logical_task_id 取该行）",
+            },
+        },
+        "required": ["run_id"],
+    },
+}
+
+
+def _handle_cc_agent_redispatch(args: dict, **kw) -> str:
+    """F7 手动重派：经统一派发门（与 cron/probe 共用），CAS 去重。"""
+    run_id = args.get("run_id")
+    if not run_id:
+        return tool_error("run_id 必填")
+    _ensure_infra()
+    if _repo is None:
+        return tool_error("infra 未初始化")
+    rec = _repo.get(run_id)
+    if rec is None:
+        return tool_error(f"找不到任务 run_id={run_id}")
+    from cli_agents.redispatch import SOURCE_MANUAL
+    verdict = _redispatch_via_gate(rec, SOURCE_MANUAL)
+    # rejected 也是正常返回（含活跃 attempt 信息，供 Hermes 向用户澄清，
+    # 不是错误——这是 F7 去重护栏起作用的预期形态）
+    return tool_result(verdict)
+
+
+registry.register(
+    name="cc_agent_redispatch",
+    toolset="delegation",
+    schema=CC_AGENT_REDISPATCH_SCHEMA,
+    handler=_handle_cc_agent_redispatch,
+    check_fn=_check_cc_agent_available,
+    emoji="🔁",
 )

@@ -64,6 +64,46 @@ class CliAgentsConfig:
     # executor
     reaper_on_startup: bool = True
     abort_inflight_on_restart: bool = True
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §2 启动前真实预检（A）：
+    # precheck.enabled=false 时回退旧行为（不预检直接 spawn）。
+    precheck_enabled: bool = True
+    precheck_timeout_s: float = 30.0  # A3: 独立超时预算 ≤30s
+    precheck_cache_ttl_s: float = 60.0  # A4: 60s 内同 Provider 成功则跳过
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 无进展观测（B）：
+    # stalled_suspected 只标记+告警不杀；auto_cancel 默认 OFF（P3 灰度再评估）。
+    cc_progress_stall_threshold_s: float = 600.0
+    cc_progress_scan_interval_s: float = 60.0
+    cc_progress_auto_cancel: bool = False
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 限流探测重派（C）：
+    # R-2-2 probe_interval_s 默认 240s（3-5 分钟窗）；R-2-3 恢复后立即重派；
+    # R-2-4 连续 10 次失败 ≈40 分钟 → 升级告警；R-2-5 探测 120 分钟 → 放弃。
+    retry_enabled: bool = True
+    retry_probe_interval_s: float = 240.0
+    retry_success_required: int = 1
+    retry_max_consecutive_failures: int = 10
+    retry_max_probe_duration_s: float = 7200.0
+
+
+# [USER-PATCH: cc-reliability-v2-20260821] 批次2 config.yaml 注释模板（AC-2-3）：
+# 写进用户 config.yaml cli_agents 段的参考（保持在这里作为单一事实源，README
+# 同步时引用）。探测间隔/阈值全部可配。
+CONFIG_TEMPLATE_COMMENTS = """
+cli_agents:
+  precheck:            # §2 启动前真实预检（"What is 2+2?" 轻量对话验证端点+模型+凭证）
+    enabled: true
+    timeout_s: 30      # 独立超时预算（≤30s），失败不启动 CC 主任务（省 token）
+    cache_ttl_s: 60    # 60s 内同 Provider 成功则跳过探测
+  cc_progress:         # §3 无进展观测（只标记+告警，不自动杀）
+    stall_threshold_s: 600   # 静默超 600s → stalled_suspected + 飞书告警
+    scan_interval_s: 60
+    auto_cancel: false       # 默认 OFF；P3 灰度后再评估
+  retry:               # §4.3 限流恢复健康探测与自动重派
+    enabled: true
+    probe_interval_s: 240        # 每 4 分钟探测一次（不占 CC 任务槽）
+    success_required: 1          # 连续成功 1 次即重派（恢复→重派 ≤60s）
+    max_consecutive_failures: 10 # 连续 10 次（≈40 分钟）不恢复 → 升级飞书告警
+    max_probe_duration_s: 7200   # 探测总时长 120 分钟 → 放弃并通知人工决策
+"""
 
 
 def load_cli_agents_config(config_path: str | Path = "~/.hermes/config.yaml") -> CliAgentsConfig:
@@ -88,6 +128,10 @@ def _from_dict(d: dict[str, Any]) -> CliAgentsConfig:
     guard = d.get("guard") or {}
     repo = d.get("repository") or {}
     trace = d.get("trace") or {}
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 三段：precheck/cc_progress/retry
+    precheck = d.get("precheck") or {}
+    cc_progress = d.get("cc_progress") or {}
+    retry = d.get("retry") or {}
     return CliAgentsConfig(
         db_path=repo.get("db_path", DEFAULT_DB_PATH),
         trace_dir=trace.get("dir", DEFAULT_TRACE_DIR),
@@ -106,4 +150,16 @@ def _from_dict(d: dict[str, Any]) -> CliAgentsConfig:
         sdk_default_max_budget_usd=float(ccsdk.get("default_max_budget_usd", 1.0)),
         reaper_on_startup=bool(executor.get("reaper_on_startup", True)),
         abort_inflight_on_restart=bool(executor.get("abort_inflight_on_restart", True)),
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 precheck/cc_progress/retry
+        precheck_enabled=bool(precheck.get("enabled", True)),
+        precheck_timeout_s=float(precheck.get("timeout_s", 30.0)),
+        precheck_cache_ttl_s=float(precheck.get("cache_ttl_s", 60.0)),
+        cc_progress_stall_threshold_s=float(cc_progress.get("stall_threshold_s", 600.0)),
+        cc_progress_scan_interval_s=float(cc_progress.get("scan_interval_s", 60.0)),
+        cc_progress_auto_cancel=bool(cc_progress.get("auto_cancel", False)),
+        retry_enabled=bool(retry.get("enabled", True)),
+        retry_probe_interval_s=float(retry.get("probe_interval_s", 240.0)),
+        retry_success_required=int(retry.get("success_required", 1)),
+        retry_max_consecutive_failures=int(retry.get("max_consecutive_failures", 10)),
+        retry_max_probe_duration_s=float(retry.get("max_probe_duration_s", 7200.0)),
     )
