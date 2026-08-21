@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 class Executor:
-    """同步编排 CC/codex 任务：insert → guard → spawn → record → trace。"""
+    """同步编排 CC/codex 任务：insert → precheck → guard → spawn → record → trace。"""
 
     def __init__(
         self, *,
@@ -32,12 +32,20 @@ class Executor:
         guard: CostGuard,
         trace: TraceWriter,
         default_timeout: int = 1200,  # 前台默认 1200s（原值，不改）
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §2 预检门（A）：
+        # None=不预检（向后兼容旧测试/旧部署）；生产由 tools 层注入。
+        precheck: "ProviderPrechecker | None" = None,
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 限流重派策略（C1）：
+        # None=429 失败仍落 failed（旧行为）。
+        retry: "RetryPolicy | None" = None,
     ) -> None:
         self._backend = backend
         self._repo = repo
         self._guard = guard
         self._trace = trace
         self._default_timeout = default_timeout
+        self._precheck = precheck
+        self._retry = retry
 
     def reap_on_start(self) -> int:
         """启动时收孤儿（红线④）。第一期 repo 通常无 running，空跑。"""
@@ -80,6 +88,36 @@ class Executor:
             trace_context=trace_context,
         )
 
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §2 真实预检（A1-A3）：
+        # insert 之后、guard 预扣之前——预检失败不启动 CC 主任务（省 token），
+        # 也不消耗频率窗（未 reserve）。分类结果（A2）落 tasks.precheck_result；
+        # 缓存命中（A4）时零 HTTP 开销。
+        if self._precheck is not None:
+            from cli_agents.precheck import PrecheckResult
+            try:
+                pre = self._precheck.check()
+            except Exception as exc:  # noqa: BLE001 — A3：预检自身异常不拖垮启动
+                pre = PrecheckResult(
+                    ok=False, category="network_error",
+                    detail=f"precheck internal error: {type(exc).__name__}: {exc}",
+                )
+            self._repo.set_precheck(run_id, pre.to_dict())
+            if not pre.ok:
+                self._repo.add_event(run_id, "precheck_failed", pre.to_dict())
+                err = f"precheck_failed:{pre.category}: {pre.detail[:300]}"
+                self._repo.update_status(run_id, "failed", error=err)
+                self._trace.write({
+                    "run_id": run_id, "backend": self._backend.backend_name,
+                    "exit_code": -1, "status": "failed", "error": err,
+                    "precheck": pre.to_dict(),
+                    "workdir": workdir, "conversation_id": conversation_id,
+                })
+                logger.warning(
+                    "execute 预检失败 run_id=%s category=%s detail=%s",
+                    run_id, pre.category, pre.detail[:120],
+                )
+                return SpawnOutput(run_id=run_id, exit_code=-1, error=err)
+
         # 红线③ + [P1-2] 频率护栏预扣：锁内查窗 + 即刻标 running（原子，防并发 race）
         if not self._guard.check_and_reserve(run_id):
             self._repo.update_status(
@@ -115,6 +153,14 @@ class Executor:
         def _on_pid(pid: int) -> None:
             self._repo.update_status(run_id, "running", pid=pid)
 
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 观测挂件（B1/B2）：
+        # spawn 开始即初始化观测列；backend 消息流经 on_event 刷新 phase/
+        # last_event_at，429 退避路径记 next_retry_at。StallMonitor（daemon）另
+        # 由 tools 层启动，按这些列做 stalled_suspected 判定。
+        from cli_agents.progress import ProgressTracker
+        tracker = ProgressTracker(self._repo, run_id)
+        tracker.on_start()
+
         # spawn（backend 内部 Popen + timeout + kill_process_tree）
         effective_timeout = (
             timeout
@@ -133,11 +179,20 @@ class Executor:
             session_id=session_to_pass,
             force_new=(conversation_id == "__new__"),  # [N009: force-new-fix-20260705] __new__ 强制 backend 重建 client
             on_pid=_on_pid,
+            on_event=tracker.on_event,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
         )
         duration_ms = int((time.monotonic() - t0) * 1000)
 
         # 映射 SpawnOutput → repo status + result
         status = self._map_status(out)
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 R-2-1：429/1302 类
+        # 限流失败不落 failed——翻转为 retry_pending（记 provider + next_probe_at），
+        # 由探测调度器接管（探测恢复→自动重派；超时→放弃）。旧部署（无 retry
+        # 策略）保持 failed 原语义。
+        retry_pending = False
+        if status == "failed" and self._retry is not None and self._retry.should_retry_pending(out):
+            status = "retry_pending"
+            retry_pending = True
         cost, tokens = self._extract_usage(out)
         # [USER-PATCH: cc-reliability-v2-20260821] B2 §1 分类持久化：从 outcome
         # artifact 取 classify_outcome 结果写入 tasks.outcome/outcome_reason。
@@ -156,6 +211,22 @@ class Executor:
             outcome_reason=outcome_fields["reason"],
         )
         self._repo.update_status(run_id, status, error=out.error)
+        if retry_pending:
+            next_probe_at = self._retry.next_probe_at()
+            self._repo.set_retry_pending(
+                run_id, provider=self._retry.provider(), next_probe_at=next_probe_at,
+            )
+            self._repo.add_event(run_id, "retry_pending", {
+                "provider": self._retry.provider(), "next_probe_at": next_probe_at,
+                "error": (out.error or "")[:300],
+            })
+            logger.info(
+                "execute 限流失败 → retry_pending run_id=%s provider=%s next_probe_at=%s",
+                run_id, self._retry.provider(), next_probe_at,
+            )
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3：终态清退避标记，
+        # phase 落终态（stalled 判定不再适用）。
+        tracker.on_finish(status)
 
         # [P1-1] 写回本次 session_id，供下次双键恢复（'__new__' 不写回）
         if conversation_id != "__new__":

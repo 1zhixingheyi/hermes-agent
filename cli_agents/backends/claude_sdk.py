@@ -292,7 +292,10 @@ class ClaudeSDKBackend(BackendBase):
             return self._default_tools
         return tuple(normalized)
 
-    async def _async_query(self, task: str, session_id: str | None) -> dict[str, Any]:
+    async def _async_query(
+        self, task: str, session_id: str | None,
+        on_event: Any = None,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
+    ) -> dict[str, Any]:
         """[USER-PATCH: cc-sdk-query-lock-20260707] query 互斥锁入口——转发到真实实现。
 
         同一常驻 SDK client 同一时间只允许一个 query/receive_response，防止并发
@@ -300,9 +303,12 @@ class ClaudeSDKBackend(BackendBase):
         创建（_get_query_lock 在此 async 上下文里调）。真实逻辑见 _async_query_unlocked。
         """
         async with self._get_query_lock():
-            return await self._async_query_unlocked(task, session_id)
+            return await self._async_query_unlocked(task, session_id, on_event=on_event)
 
-    async def _async_query_unlocked(self, task: str, session_id: str | None) -> dict[str, Any]:
+    async def _async_query_unlocked(
+        self, task: str, session_id: str | None,
+        on_event: Any = None,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
+    ) -> dict[str, Any]:
         """异步执行单次 query，返回结果字典。
 
         [N006: actions-summary-20260705] 同时收集 AssistantMessage 里的 tool_use
@@ -332,6 +338,15 @@ class ClaudeSDKBackend(BackendBase):
         stop_reason: str | None = None
 
         async for msg in self._client.receive_response():
+            # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 观测（B1）：每条
+            # 消息映射 phase（tool_use/tool_result → tool_running；assistant 文本/
+            # thinking → thinking；system → waiting_provider）回调给 executor 的
+            # ProgressTracker 刷 last_event_at/phase。回调异常不得打断消息流。
+            if on_event is not None:
+                try:
+                    on_event({"phase": self._phase_of_message(msg)})
+                except Exception:  # noqa: BLE001 — 观测回调失败不影响执行
+                    logger.debug("on_event callback failed", exc_info=True)
             # ResultMessage 是每轮的最终消息
             if hasattr(msg, "result") and msg.result:
                 result_text = msg.result
@@ -450,6 +465,32 @@ class ClaudeSDKBackend(BackendBase):
                 out.append(text.strip())
         return out
 
+    @staticmethod
+    def _phase_of_message(msg: Any) -> str:
+        """[USER-PATCH: cc-reliability-v2-20260821] 批次2 §3（B1）：SDK 消息 →
+        phase 词汇表（progress.py）。
+
+        - AssistantMessage：content 含 tool_use → tool_running；纯文本/thinking
+          → thinking。
+        - UserMessage（tool_result 回流）→ tool_running。
+        - SystemMessage / ResultMessage / 其他 → waiting_provider（事件本身证明
+          活性，但无模型输出进展；ResultMessage 的终态由 executor 收尾）。
+        block 形态不定（dict/dataclass），与 _extract_actions 同款三路兼容。
+        """
+        content = getattr(msg, "content", None)
+        if not isinstance(content, list):
+            return "waiting_provider"
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "tool_use":
+                    return "tool_running"
+            else:
+                if type(block).__name__ == "ToolUseBlock" or (
+                    getattr(block, "type", None) == "tool_use"
+                ):
+                    return "tool_running"
+        return "thinking"
+
     def spawn(
         self,
         task: str,
@@ -465,6 +506,7 @@ class ClaudeSDKBackend(BackendBase):
         session_id: str | None = None,
         force_new: bool = False,  # [N009: force-new-fix-20260705] 强制断开旧 client 开新对话
         on_pid: Any = None,  # [P0-2] SDK 常驻 client 无单次子进程 pid 暴露，不回调（签名对齐基类）
+        on_event: Any = None,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 观测回调
     ) -> SpawnOutput:
         if run_id is None:
             run_id = f"cc-sdk-{uuid.uuid4().hex[:12]}"
@@ -495,8 +537,16 @@ class ClaudeSDKBackend(BackendBase):
         for attempt in range(7):
             try:
                 runner_timeout = timeout + 10 if timeout is not None else None
+                # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3：on_event 仅在
+                # 有观测回调时透传——不破坏既有调用方/测试桩的 _async_query 签名
+                # （兼容优先，观测是可选增强）。
+                query_coro = (
+                    self._async_query(task, session_id, on_event=on_event)
+                    if on_event is not None
+                    else self._async_query(task, session_id)
+                )
                 result = self._run_async(
-                    asyncio.wait_for(self._async_query(task, session_id), timeout=timeout),
+                    asyncio.wait_for(query_coro, timeout=timeout),
                     timeout=runner_timeout,  # 多给 10s 余量；None 表示后台长任务不限时
                 )
             except asyncio.TimeoutError:
@@ -512,6 +562,19 @@ class ClaudeSDKBackend(BackendBase):
                     retried_429 = getattr(self, '_429_retry_count', 0)
                     if retried_429 < self._RATE_LIMIT_MAX_RETRIES:
                         self._429_retry_count = retried_429 + 1
+                        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 B2：
+                        # 429 退避显式记 next_retry_at（冷却截止）——退避期间
+                        # StallMonitor 不得做无进展判定。
+                        if on_event is not None:
+                            try:
+                                from cli_agents.progress import next_retry_after
+                                cooldown = self._RATE_LIMIT_COOLDOWN_S * (retried_429 + 1)
+                                on_event({
+                                    "phase": "rate_limited",
+                                    "next_retry_at": next_retry_after(cooldown),
+                                })
+                            except Exception:  # noqa: BLE001 — 观测回调失败不影响重试
+                                logger.debug("on_event backoff callback failed", exc_info=True)
                         self._rate_limit_sleep(retried_429)
                         # 429 不需要 invalidate client（连接没断，只是 API 限流）
                         continue  # 重新走 for attempt 循环

@@ -24,10 +24,16 @@ STATES = (
     "timeout",      # 超时被 kill
     "aborted",      # 重启时孤儿回收（pid 已死）
     "budget_exceeded",  # 频率护栏拒绝（未 spawn）
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 R-2-1：429/1302 限流
+    # 失败不再静默落 failed——进 retry_pending 等 probe 调度器探测恢复后重派。
+    "retry_pending",    # 限流失败待重派（记 retry_provider + next_probe_at）
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 R-2-3：探测恢复后已重派
+    # 出新任务（新 run_id），本 attempt 的终态。
+    "redispatched",     # 已被探测调度器重派到新任务
 )
-_TERMINAL = {"done", "failed", "timeout", "aborted", "budget_exceeded"}
-# 计入频率窗的状态（已真正发起 spawn 的）
-_SPAWNED = {"running", "done", "failed", "timeout", "aborted"}
+_TERMINAL = {"done", "failed", "timeout", "aborted", "budget_exceeded", "redispatched"}
+# 计入频率窗的状态（已真正发起 spawn 的；retry_pending/redispatched 都 spawn 过）
+_SPAWNED = {"running", "done", "failed", "timeout", "aborted", "retry_pending", "redispatched"}
 
 
 @dataclass
@@ -59,6 +65,21 @@ class TaskRecord:
     # budget_exceeded）；outcome_reason=分类依据摘要。旧记录/旧库为 NULL。
     outcome: str | None = None
     outcome_reason: str | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §2 预检结果（A2）：
+    # JSON {ok,category,detail,status_code,model,provider,latency_ms,checked_at}，
+    # 四类失败 auth_401/model_mismatch_400/rate_limited_429/network_error。
+    precheck_result: dict | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 无进展观测（B1）：
+    # phase ∈ thinking/tool_running/waiting_provider/rate_limited/backoff/
+    # stalled_suspected（+终态 done/failed 等）；next_retry_at 为 429/1302
+    # 显式退避截止（B2：退避截止前不得触发无进展判定）。
+    last_event_at: str | None = None
+    last_progress_at: str | None = None
+    phase: str | None = None
+    next_retry_at: str | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 限流重派（C1）：
+    retry_provider: str | None = None
+    next_probe_at: str | None = None
 
 
 def _now_iso() -> str:
@@ -151,6 +172,15 @@ class TaskRepository:
         # 机制（PRAGMA table_info 检查 + ALTER，重复执行无副作用，旧库向后兼容）。
         ("outcome", "ALTER TABLE tasks ADD COLUMN outcome TEXT"),
         ("outcome_reason", "ALTER TABLE tasks ADD COLUMN outcome_reason TEXT"),
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §2/§3/§4.3 七列同机制幂等补齐：
+        # precheck_result（A2 预检分类）、观测四列（B1/B2）、限流重派两列（C1）。
+        ("precheck_result", "ALTER TABLE tasks ADD COLUMN precheck_result TEXT"),
+        ("last_event_at", "ALTER TABLE tasks ADD COLUMN last_event_at TEXT"),
+        ("last_progress_at", "ALTER TABLE tasks ADD COLUMN last_progress_at TEXT"),
+        ("phase", "ALTER TABLE tasks ADD COLUMN phase TEXT"),
+        ("next_retry_at", "ALTER TABLE tasks ADD COLUMN next_retry_at TEXT"),
+        ("retry_provider", "ALTER TABLE tasks ADD COLUMN retry_provider TEXT"),
+        ("next_probe_at", "ALTER TABLE tasks ADD COLUMN next_probe_at TEXT"),
     )
 
     def _ensure_trace_columns(self, c: sqlite3.Connection) -> None:
@@ -187,10 +217,29 @@ class TaskRepository:
                     project_canonical TEXT,
                     trace_context TEXT,
                     outcome TEXT,
-                    outcome_reason TEXT
+                    outcome_reason TEXT,
+                    precheck_result TEXT,
+                    last_event_at TEXT,
+                    last_progress_at TEXT,
+                    phase TEXT,
+                    next_retry_at TEXT,
+                    retry_provider TEXT,
+                    next_probe_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+                -- [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 R-2-6 全链路
+                -- 事件表：probe_ok/probe_fail/redispatched/abandoned（+ stalled_suspected/
+                -- retry_pending/precheck_failed）。验收 AC-2-4 直接对它做时间差计算。
+                CREATE TABLE IF NOT EXISTS task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_task_events_run ON task_events(run_id);
+                CREATE INDEX IF NOT EXISTS idx_task_events_type ON task_events(event_type, created_at);
                 CREATE TABLE IF NOT EXISTS sessions (
                     conversation_id TEXT NOT NULL DEFAULT '',
                     workdir TEXT NOT NULL DEFAULT '',
@@ -344,6 +393,137 @@ class TaskRepository:
             row = c.execute(sql, (since,)).fetchone()
         return float(row[0]) if row else 0.0
 
+    # ── [USER-PATCH: cc-reliability-v2-20260821] 批次2：预检/观测/重派持久化 ──
+
+    def set_precheck(self, run_id: str, result: dict) -> None:
+        """A2: 预检结果（JSON dict）写入 tasks.precheck_result。"""
+        import json as _json
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET precheck_result=? WHERE run_id=?",
+                (_json.dumps(result, ensure_ascii=False), run_id),
+            )
+
+    def update_progress(
+        self, run_id: str, *,
+        phase: str | None = None,
+        last_event_at: str | None = None,
+        last_progress_at: str | None = None,
+        next_retry_at: str | None = ...,
+        clear_next_retry: bool = False,
+    ) -> None:
+        """B1/B2: 观测列部分更新（None 字段不动；next_retry_at 用哨兵区分"不改"
+        与"清空"——clear_next_retry=True 时置 NULL）。"""
+        sets, args = [], []
+        if phase is not None:
+            sets.append("phase=?"); args.append(phase)
+        if last_event_at is not None:
+            sets.append("last_event_at=?"); args.append(last_event_at)
+        if last_progress_at is not None:
+            sets.append("last_progress_at=?"); args.append(last_progress_at)
+        if clear_next_retry:
+            sets.append("next_retry_at=NULL")
+        elif next_retry_at is not ...:
+            sets.append("next_retry_at=?"); args.append(next_retry_at)
+        if not sets:
+            return
+        args.append(run_id)
+        with self._conn() as c:
+            c.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE run_id=?", args)
+
+    def set_retry_pending(self, run_id: str, *, provider: str, next_probe_at: str) -> None:
+        """C1/R-2-1: 限流失败 → retry_pending（记 provider + 首次 next_probe_at）。
+        非终态：finished_at 不写，等重派/放弃时再落。executor 终态映射处调用
+        （status 已由 update_status 置为 retry_pending，这里补 provider/探测列）。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET retry_provider=?, next_probe_at=?, phase='rate_limited' "
+                "WHERE run_id=? AND status='retry_pending'",
+                (provider, next_probe_at, run_id),
+            )
+
+    def push_next_probe(self, run_id: str, next_probe_at: str) -> None:
+        """探测失败后顺延下一次探测时刻（仍 retry_pending 的任务）。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET next_probe_at=?, phase='backoff' "
+                "WHERE run_id=? AND status='retry_pending'",
+                (next_probe_at, run_id),
+            )
+
+    def claim_for_redispatch(self, run_id: str) -> bool:
+        """C3: 重派前 CAS 认领——仅当仍处 retry_pending 时置 redispatched。
+        rowcount=1 表示认领成功（at-most-once，防止与手动重派双跑的基本护栏；
+        完整 F7 统一派发入口在批次3）。"""
+        with self._conn() as c:
+            cur = c.execute(
+                "UPDATE tasks SET status='redispatched', next_probe_at=NULL, "
+                "finished_at=? WHERE run_id=? AND status='retry_pending'",
+                (_now_iso(), run_id),
+            )
+            return cur.rowcount == 1
+
+    def list_retry_pending(self) -> list[TaskRecord]:
+        """C2: 待探测任务（探测调度器按 provider 聚合）。"""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM tasks WHERE status='retry_pending' ORDER BY created_at"
+            ).fetchall()
+        return [_row_to_record(r) for r in rows]
+
+    def abandon_retry(self, run_id: str, *, error: str) -> None:
+        """C4/R-2-5: 探测超时上限 → 放弃（落终态 failed，error 说明人工决策）。"""
+        with self._conn() as c:
+            c.execute(
+                "UPDATE tasks SET status='failed', error=?, finished_at=?, "
+                "next_probe_at=NULL WHERE run_id=? AND status='retry_pending'",
+                (error, _now_iso(), run_id),
+            )
+
+    # ── 事件表（C5/R-2-6：probe_ok/probe_fail/redispatched/abandoned 等）──
+
+    def add_event(self, run_id: str, event_type: str, payload: dict | None = None) -> None:
+        import json as _json
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO task_events(run_id, event_type, payload, created_at) "
+                "VALUES(?, ?, ?, ?)",
+                (run_id, event_type,
+                 _json.dumps(payload, ensure_ascii=False) if payload else None,
+                 _now_iso()),
+            )
+
+    def list_events(
+        self, *, run_id: str | None = None, event_type: str | None = None,
+        since: str | None = None, limit: int = 500,
+    ) -> list[dict]:
+        """C5/AC-2-4: 事件查询（按 run/类型/时间过滤，旧→新）。payload 解析回 dict。"""
+        import json as _json
+        sql = "SELECT * FROM task_events WHERE 1=1"
+        args: list[Any] = []
+        if run_id is not None:
+            sql += " AND run_id=?"; args.append(run_id)
+        if event_type is not None:
+            sql += " AND event_type=?"; args.append(event_type)
+        if since is not None:
+            sql += " AND created_at>=?"; args.append(since)
+        sql += " ORDER BY id ASC LIMIT ?"; args.append(limit)
+        with self._conn() as c:
+            rows = c.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            payload = None
+            if r["payload"]:
+                try:
+                    payload = _json.loads(r["payload"])
+                except (TypeError, ValueError):
+                    payload = None
+            out.append({
+                "id": r["id"], "run_id": r["run_id"], "event_type": r["event_type"],
+                "payload": payload, "created_at": r["created_at"],
+            })
+        return out
+
     def find_session(self, *, backend: str, conversation_id: str | None = None,
                      workdir: str | None = None) -> str | None:
         """[P1-1] 双键查上次 session_id：conversation_id 显式优先，否则 workdir。
@@ -409,6 +589,11 @@ def _row_to_record(row: sqlite3.Row) -> TaskRecord:
         except (TypeError, ValueError):
             return default
 
+    def _col(name: str) -> Any:
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 keys() 防御读新列（与
+        # outcome 同模式：幂等迁移保证列必在，防御仅兜底极端场景）。
+        return row[name] if name in row.keys() else None
+
     return TaskRecord(
         run_id=row["run_id"], backend=row["backend"], task=row["task"],
         status=row["status"], workdir=row["workdir"], pid=row["pid"],
@@ -427,4 +612,12 @@ def _row_to_record(row: sqlite3.Row) -> TaskRecord:
         # 的幂等迁移保证列必在；keys() 防御仅兜底极端场景（外部并发降级表结构）。
         outcome=row["outcome"] if "outcome" in row.keys() else None,
         outcome_reason=row["outcome_reason"] if "outcome_reason" in row.keys() else None,
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 读回预检/观测/重派列
+        precheck_result=_load_json(_col("precheck_result"), None),
+        last_event_at=_col("last_event_at"),
+        last_progress_at=_col("last_progress_at"),
+        phase=_col("phase"),
+        next_retry_at=_col("next_retry_at"),
+        retry_provider=_col("retry_provider"),
+        next_probe_at=_col("next_probe_at"),
     )

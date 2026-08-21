@@ -340,6 +340,10 @@ class ClaudeCodeBackend(BackendBase):
         session_id: str | None = None,
         force_new: bool = False,  # query() 无状态，每次新查询，忽略
         on_pid: Callable[[int], None] | None = None,  # query() 不暴露子进程 pid，不回调
+        # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3：签名对齐基类。
+        # subprocess 后端无流式消息，on_event 接受但忽略（观测列退化为
+        # executor on_start/on_finish 的时间戳，stalled 判定仍可用）。
+        on_event: Callable[[dict], None] | None = None,
     ) -> SpawnOutput:
         if run_id is None:
             run_id = f"cc-code-{uuid.uuid4().hex[:12]}"
