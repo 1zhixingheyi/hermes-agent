@@ -54,6 +54,11 @@ class TaskRecord:
     requirement_refs: list[str] | None = None
     project_canonical: str | None = None
     trace_context: dict | None = None
+    # [USER-PATCH: cc-reliability-v2-20260821] B2 §1 终态分类持久化：
+    # outcome=classify_outcome 词汇表（success/failed/done_max_turns/cancelled/
+    # budget_exceeded）；outcome_reason=分类依据摘要。旧记录/旧库为 NULL。
+    outcome: str | None = None
+    outcome_reason: str | None = None
 
 
 def _now_iso() -> str:
@@ -142,10 +147,14 @@ class TaskRepository:
         ("requirement_refs", "ALTER TABLE tasks ADD COLUMN requirement_refs TEXT"),
         ("project_canonical", "ALTER TABLE tasks ADD COLUMN project_canonical TEXT"),
         ("trace_context", "ALTER TABLE tasks ADD COLUMN trace_context TEXT"),
+        # [USER-PATCH: cc-reliability-v2-20260821] B2 outcome 两列并入同一幂等迁移
+        # 机制（PRAGMA table_info 检查 + ALTER，重复执行无副作用，旧库向后兼容）。
+        ("outcome", "ALTER TABLE tasks ADD COLUMN outcome TEXT"),
+        ("outcome_reason", "ALTER TABLE tasks ADD COLUMN outcome_reason TEXT"),
     )
 
     def _ensure_trace_columns(self, c: sqlite3.Connection) -> None:
-        """幂等补列：表已存在但缺追溯列时 ALTER（重复执行无副作用）。"""
+        """幂等补列：表已存在但缺追溯/outcome 列时 ALTER（重复执行无副作用）。"""
         existing = {row[1] for row in c.execute("PRAGMA table_info(tasks)")}
         for col, ddl in self._TRACE_COLUMNS:
             if col not in existing:
@@ -176,7 +185,9 @@ class TaskRepository:
                     finished_at TEXT,
                     requirement_refs TEXT,
                     project_canonical TEXT,
-                    trace_context TEXT
+                    trace_context TEXT,
+                    outcome TEXT,
+                    outcome_reason TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
@@ -283,14 +294,21 @@ class TaskRepository:
         self, run_id: str, *, exit_code: int, cost_usd: float | None = None,
         input_tokens: int = 0, output_tokens: int = 0, cache_read_tokens: int = 0,
         num_turns: int | None = None, cc_debug_log_path: str | None = None,
+        # [USER-PATCH: cc-reliability-v2-20260821] B2 §1 分类持久化（可选，缺省
+        # 不写列——无 outcome artifact 的后端/旧路径保持 NULL，向后兼容）。
+        # PG 镜像暂不加列：生产 PG agent_tasks 表未迁移（动生产库超出本批范围），
+        # 先落 SQLite 权威源；PG 列迁移列批次2 前置项。
+        outcome: str | None = None,
+        outcome_reason: str | None = None,
     ) -> None:
         with self._conn() as c:
             c.execute(
                 "UPDATE tasks SET exit_code=?, cost_usd=?, input_tokens=?, "
-                "output_tokens=?, cache_read_tokens=?, num_turns=?, cc_debug_log_path=? "
-                "WHERE run_id=?",
+                "output_tokens=?, cache_read_tokens=?, num_turns=?, cc_debug_log_path=?, "
+                "outcome=?, outcome_reason=? WHERE run_id=?",
                 (exit_code, cost_usd, input_tokens, output_tokens,
-                 cache_read_tokens, num_turns, cc_debug_log_path, run_id),
+                 cache_read_tokens, num_turns, cc_debug_log_path,
+                 outcome, outcome_reason, run_id),
             )
         # [USER-PATCH: ops-pg-dual-write-20260805] PG 镜像
         self._pg_execute(
@@ -405,4 +423,8 @@ def _row_to_record(row: sqlite3.Row) -> TaskRecord:
         requirement_refs=_load_json(row["requirement_refs"], None),
         project_canonical=row["project_canonical"],
         trace_context=_load_json(row["trace_context"], None),
+        # [USER-PATCH: cc-reliability-v2-20260821] B2 读回 outcome 两列。__init__
+        # 的幂等迁移保证列必在；keys() 防御仅兜底极端场景（外部并发降级表结构）。
+        outcome=row["outcome"] if "outcome" in row.keys() else None,
+        outcome_reason=row["outcome_reason"] if "outcome_reason" in row.keys() else None,
     )

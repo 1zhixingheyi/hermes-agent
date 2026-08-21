@@ -984,7 +984,19 @@ def _push_completion_event(
         "dispatched_at": dispatched_at,
         "completed_at": completed_at,
         "exit_reason": result.get("exit_reason"),
+        # [USER-PATCH: cc-reliability-v2-20260821] R-H7-4 显式幂等键：事件级
+        # event_id = delegation_id（durable claim/in-flight 去重同源），载荷
+        # 自描述，消费端按其去重不重复通知。
+        "event_id": record.get("delegation_id"),
     }
+    # [USER-PATCH: cc-reliability-v2-20260821] R-H7-1/2/3 H7 结果投影字段透传：
+    # CC 后台任务（cc_agent_tool _runner）在 result dict 附带投影正文/可重取
+    # 引用/截断标记；普通 delegate_task 子代理 result 无这些键 → 不透传
+    # （additive，老消费端不受影响）。
+    for _k in ("result_text", "result_ref", "cc_session_id",
+               "result_truncated", "result_original_bytes", "result_source"):
+        if result.get(_k) is not None:
+            evt[_k] = result[_k]
     # Routing origin captured at dispatch (see _capture_routing_origin):
     # additive, lets the gateway reconstruct a full SessionSource (incl.
     # scope_id for relay tenant egress) when its own caches are cold.

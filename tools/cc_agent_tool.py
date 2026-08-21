@@ -580,13 +580,40 @@ def _dispatch_background(
                 if a.get("type") == "actions":
                     actions = a.get("actions", [])
 
+        # [USER-PATCH: cc-reliability-v2-20260821] H7 结果投影（SPEC §3.1）：
+        # 完成通知正文从 CC 会话 JSONL 重投影——修复"报告 + Stop-hook 自检文本
+        # 并存时误选自检文本"。载荷附 session_id + result_ref（可重取完整正文）；
+        # >40KB 截断保护在 assemble_notification_result 内做（绝不静默截断）。
+        # summary 预览也改用投影后正文（预览错了正文必错）。
+        try:
+            from cli_agents.result_projection import assemble_notification_result
+            projection = assemble_notification_result(
+                stdout=out.stdout, artifacts=out.artifacts, workdir=workdir,
+            )
+        except Exception as exc:  # noqa: BLE001 — 投影失败退回旧行为（stdout 直传）
+            logger.warning("cc_agent_tool: H7 结果投影失败，退回 stdout: %s", exc)
+            projection = {
+                "result_text": out.stdout or "",
+                "result_ref": None, "cc_session_id": None,
+                "result_truncated": False, "result_original_bytes": 0,
+                "result_source": "stdout_fallback",
+            }
+
+        projected_body = projection.get("result_text") or ""
         return {
             "status": "timeout" if is_timeout else ("completed" if is_success else "error"),
             "run_id": out.run_id,
             "exit_code": out.exit_code,
             "stdout": out.stdout,
             "error": out.error,
-            "summary": (out.stdout or "")[:500] if out.stdout else (out.error or "")[:500],
+            "summary": projected_body[:500] if projected_body else (out.error or "")[:500],
+            # [USER-PATCH: cc-reliability-v2-20260821] R-H7-1/2/3：投影正文 + 可重取引用
+            "result_text": projected_body,
+            "result_ref": projection.get("result_ref"),
+            "cc_session_id": projection.get("cc_session_id"),
+            "result_truncated": projection.get("result_truncated", False),
+            "result_original_bytes": projection.get("result_original_bytes"),
+            "result_source": projection.get("result_source"),
             "api_calls": api_calls,  # None = 未知（不报假 0）
             "duration_seconds": duration,
             "actions": actions,
