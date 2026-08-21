@@ -457,35 +457,44 @@ class ClaudeCodeBackend(BackendBase):
         if actions:
             artifacts.append({"type": "actions", "actions": actions})
 
-        # 错误态判定（对齐 claude_sdk.py）
+        # [USER-PATCH: cc-reliability-v2-20260821] §1 终态判定收敛为共享 classify_outcome
+        # 纯函数（cli_agents/outcome.py）。原 inline 逻辑语义全部迁入；回放 fixture 里
+        # error_max_turns 误判样本（bc3a7bea16af）即来自本后端（default_backend）。
+        # 关键修复同 claude_sdk.py：中间事件不判 failed / api_status 优先 /
+        # max_turns 二义语义 / 未知 subtype fail-safe / cancelled。
+        from cli_agents.outcome import classify_outcome
+
+        outcome = classify_outcome(
+            subtype=result.get("subtype", ""),
+            is_error=result.get("is_error", False),
+            api_error_status=result.get("api_error_status"),
+            errors=result.get("errors", []) or [],
+            stop_reason=result.get("stop_reason"),
+            result_text=result.get("result_text", ""),
+            actions=result.get("actions", []),
+            num_turns=result.get("num_turns") or 0,
+            cost=cost or 0.0,
+        )
         subtype = result.get("subtype", "")
         is_error = result.get("is_error", False)
         api_error_status = result.get("api_error_status")
         errors = result.get("errors", []) or []
         stop_reason = result.get("stop_reason")
-
-        exit_code = 0
-        error_msg: str | None = None
-        if is_error or (subtype and subtype not in ("", "success")):
-            exit_code = 1
-            detail = "; ".join(errors) or result.get("result_text", "")
-            error_msg = (
-                f"ClaudeCode subtype={subtype or 'unknown'} "
-                f"api_status={api_error_status}: {detail[:_MAX_LOG_LEN]}"
-            )
-        if subtype == "budget_exceeded":
-            exit_code = 1
-            error_msg = f"budget exceeded (total_cost_usd={cost})"
-        if stop_reason in ("max_tokens", "error") and exit_code == 0:
-            exit_code = 1
-            error_msg = f"ClaudeCode stop_reason={stop_reason}: 响应未正常完成"
-        # 防御兜底：跑了工具但正文回传为空 → 判失败，避免静默吞掉异常态
         result_text = result.get("result_text", "")
-        if not result_text and actions and exit_code == 0:
-            exit_code = 1
-            error_msg = (
-                f"query 正文回传失败: actions={len(actions)} 但 stdout 为空 (subtype={subtype})"
-            )
+        exit_code = outcome.exit_code
+        # claude_code 前缀保留（回放 fixture 的 evidence_error_prefix 依赖该格式）
+        error_msg = (
+            outcome.error_msg.replace("ClaudeSDK subtype=", "ClaudeCode subtype=", 1)
+            if outcome.error_msg else None
+        )
+        # [USER-PATCH: cc-reliability-v2-20260821] §1.2 outcome artifact（同 claude_sdk）
+        artifacts.append({
+            "type": "outcome",
+            "outcome": outcome.outcome,
+            "exit_code": outcome.exit_code,
+            "error_category": outcome.error_category,
+            "reason": outcome.reason,
+        })
 
         if subtype or is_error or api_error_status:
             artifacts.append({

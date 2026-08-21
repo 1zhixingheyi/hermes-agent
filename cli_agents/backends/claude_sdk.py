@@ -620,47 +620,42 @@ class ClaudeSDKBackend(BackendBase):
         if result.get("actions"):
             artifacts.append({"type": "actions", "actions": result["actions"]})
 
-        # [USER-PATCH: sdk-error-detection-20260706] R001/R002: 据 ResultMessage 错误态设
-        # exit_code——对齐 CLI 后端 claude_code.py 的 subtype 校验。之前无条件 exit_code=0，
-        # 把 subtype="error"/is_error=True 的错误态当成功返回，表现为空转（exit_code=0, stdout=""）。
+        # [USER-PATCH: cc-reliability-v2-20260821] §1 终态判定收敛为共享 classify_outcome
+        # 纯函数（cli_agents/outcome.py，v2 修正移植自 83736a5559）。原 inline 逻辑
+        # （sdk-error-detection-20260706 R001/R002/R004 + Bug B 兜底）全部迁入，语义
+        # 见 outcome.py 规则注释。关键修复：① 中间事件（thinking_tokens）不再判
+        # failed；② api_error_status 优先于 subtype（治 401 假 success）；③
+        # error_max_turns 有产出 → done_max_turns 警告级；④ 未知 subtype fail-safe
+        # 判失败；⑤ 中间事件无产出 → cancelled。
+        from cli_agents.outcome import classify_outcome
+
+        outcome = classify_outcome(
+            subtype=result.get("subtype", ""),
+            is_error=result.get("is_error", False),
+            api_error_status=result.get("api_error_status"),
+            errors=result.get("errors", []) or [],
+            stop_reason=result.get("stop_reason"),
+            result_text=result.get("result_text", ""),
+            actions=result.get("actions", []),
+            num_turns=result.get("num_turns") or 0,
+            cost=result.get("cost") or 0.0,
+        )
         subtype = result.get("subtype", "")
         is_error = result.get("is_error", False)
         api_error_status = result.get("api_error_status")
         errors = result.get("errors", []) or []
         stop_reason = result.get("stop_reason")
-
-        exit_code = 0
-        error_msg: str | None = None
-        if is_error or (subtype and subtype not in ("", "success")):
-            exit_code = 1
-            detail = "; ".join(errors) or result.get("result_text", "")
-            error_msg = (
-                f"ClaudeSDK subtype={subtype or 'unknown'} "
-                f"api_status={api_error_status}: {detail[:2000]}"
-            )
-        if subtype == "budget_exceeded":
-            exit_code = 1
-            error_msg = f"budget exceeded (total_cost_usd={result.get('cost')})"
-        if stop_reason in ("max_tokens", "error") and exit_code == 0:
-            exit_code = 1
-            error_msg = f"ClaudeSDK stop_reason={stop_reason}: 响应未正常完成"
-        # [USER-PATCH: sdk-error-detection-20260706] R004 防御性兜底：CC 实际跑了工具（有
-        # actions）但正文回传为空 → 判失败，避免静默吞掉"干了活但没回正文"的异常态。
-        if not result.get("result_text") and result.get("actions") and exit_code == 0:
-            exit_code = 1
-            error_msg = (
-                f"SDK 正文回传失败: actions={len(result['actions'])} 但 stdout 为空 "
-                f"(subtype={subtype})"
-            )
-        # [USER-PATCH: cc-sdk-empty-success-retry-20260707] Bug B 兜底：重试用尽后仍空成功
-        # （无正文无动作 num_turns<=1）→ 判失败。重试在 spawn 顶部 for 循环已做一次，
-        # 走到这里说明第二次仍是空壳——不再静默 exit_code=0，明确报错让上层感知。
-        if exit_code == 0 and self._is_empty_success(result):
-            exit_code = 1
-            error_msg = (
-                f"ClaudeSDK 秒级空返回: num_turns={result.get('num_turns')} 无正文无动作 "
-                f"(subtype={subtype}, 重试后仍空) — 疑 session 残留或中转空响应"
-            )
+        exit_code = outcome.exit_code
+        error_msg = outcome.error_msg
+        # [USER-PATCH: cc-reliability-v2-20260821] §1.2 outcome artifact：分类结果
+        # （outcome/依据摘要）随 SpawnOutput 上行，executor 写入 tasks.db。
+        artifacts.append({
+            "type": "outcome",
+            "outcome": outcome.outcome,
+            "exit_code": outcome.exit_code,
+            "error_category": outcome.error_category,
+            "reason": outcome.reason,
+        })
 
         # [USER-PATCH: sdk-error-detection-20260706] 错误态详情进 artifact，供 Hermes
         # 汇总/事后分析（之前完全无观测手段，is_error/subtype/errors 全被丢）。

@@ -1,0 +1,322 @@
+{
+ "_source": "SPEC-CC-SDK-RELIABILITY-V2 §3.2 AC-1-1 回放 fixtures：15 条真实生产记录，真实字段（subtype/api_error_status/num_turns/有无正文）只读提取自生产 ~/.hermes/cli_agents/tasks.db（scripts/extract_replay_fixtures.py，禁止编造）；期望判定（expected）是 v2 设计契约：7×thinking_tokens 正常收尾→success、1×error_max_turns(num_turns=11,有实质产出)→done_max_turns、7×subtype=success+api=401→failed(auth_error)。移植自 83736a5559 fixture，期望按 v2 语义更新。",
+ "_regen": "venv/bin/python -m cli_agents.scripts.extract_replay_fixtures",
+ "_count": 15,
+ "cases": [
+  {
+   "replay_id": "d303456405f0",
+   "run_id": "claude_sdk-d303456405f0",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": null,
+   "subtype": "thinking_tokens",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": true,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=thinking_tokens api_status=None: "
+  },
+  {
+   "replay_id": "3e02d6a4a7ab",
+   "run_id": "claude_sdk-3e02d6a4a7ab",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": null,
+   "subtype": "thinking_tokens",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": true,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=thinking_tokens api_status=None: 我先理解需求，读取 master-spec.md 和查看项"
+  },
+  {
+   "replay_id": "812f06f0ef98",
+   "run_id": "claude_sdk-812f06f0ef98",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": null,
+   "subtype": "thinking_tokens",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": true,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=thinking_tokens api_status=None: 会话恢复。后端已完成验证（75 节点/21 边/详情接口）"
+  },
+  {
+   "replay_id": "a4d934428777",
+   "run_id": "claude_sdk-a4d934428777",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": null,
+   "subtype": "thinking_tokens",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": true,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=thinking_tokens api_status=None: 我先理解任务全貌。按 CLAUDE.md 要求，前端改动前"
+  },
+  {
+   "replay_id": "f62bc671877e",
+   "run_id": "claude_sdk-f62bc671877e",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": null,
+   "subtype": "thinking_tokens",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": true,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=thinking_tokens api_status=None: E2E 已通过 ✅，claude_code 重构任务全部完"
+  },
+  {
+   "replay_id": "6e28870b6bd7",
+   "run_id": "claude_sdk-6e28870b6bd7",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": null,
+   "subtype": "thinking_tokens",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": true,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=thinking_tokens api_status=None: 我会按这个复杂任务的要求，严格分阶段执行。先做审计（只读）"
+  },
+  {
+   "replay_id": "fd9ba28cbfc3",
+   "run_id": "claude_sdk-fd9ba28cbfc3",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": null,
+   "subtype": "thinking_tokens",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": true,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=thinking_tokens api_status=None: 这是一个复杂的安全加固任务。让我先全面理解当前 workt"
+  },
+  {
+   "replay_id": "bc3a7bea16af",
+   "run_id": "claude_code-bc3a7bea16af",
+   "backend": "claude_code",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 11,
+   "subtype": "error_max_turns",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": false,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "done_max_turns",
+    "error_category": "max_turns_reached"
+   },
+   "evidence_error_prefix": "Claude Code subtype=error_max_turns: "
+  },
+  {
+   "replay_id": "3f124e6f7f1a",
+   "run_id": "claude_sdk-3f124e6f7f1a",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "success",
+   "is_error": true,
+   "api_error_status": 401,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "auth_error"
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  },
+  {
+   "replay_id": "fee7ec0fb7b5",
+   "run_id": "claude_sdk-fee7ec0fb7b5",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "success",
+   "is_error": true,
+   "api_error_status": 401,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "auth_error"
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  },
+  {
+   "replay_id": "df1bdb4e3ec8",
+   "run_id": "claude_sdk-df1bdb4e3ec8",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "success",
+   "is_error": true,
+   "api_error_status": 401,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "auth_error"
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  },
+  {
+   "replay_id": "c7946e5cf86a",
+   "run_id": "claude_sdk-c7946e5cf86a",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "success",
+   "is_error": true,
+   "api_error_status": 401,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "auth_error"
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  },
+  {
+   "replay_id": "b099fc11a8c2",
+   "run_id": "claude_sdk-b099fc11a8c2",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "success",
+   "is_error": true,
+   "api_error_status": 401,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "auth_error"
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  },
+  {
+   "replay_id": "50c0f3d88a29",
+   "run_id": "claude_sdk-50c0f3d88a29",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "success",
+   "is_error": true,
+   "api_error_status": 401,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "auth_error"
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  },
+  {
+   "replay_id": "1253860c3513",
+   "run_id": "claude_sdk-1253860c3513",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "success",
+   "is_error": true,
+   "api_error_status": 401,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "auth_error"
+   },
+   "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  }
+ ]
+}
