@@ -38,6 +38,65 @@ AUTH_401_IDS = [  # 实测 7 条 failed 且 error 含 401（subtype=success+api_
     "b099fc11a8c2", "50c0f3d88a29", "1253860c3513",
 ]
 
+# [USER-PATCH: cc-reliability-v2-20260821] 复审修复回归样本（构造，非 DB 提取）：
+# 生产 tasks.db 无 subtype=hook_response 记录（按 subtype 分组核查无此形态）——
+# 实测形态出现在 test_spawn_real_ok 真实 API 路径：Stop hook 回调（notify-stop.sh
+# 等）产生的终态 subtype + stdout='OK' 正文，曾被未知-subtype fail-safe 误判
+# failed（test_spawn_real_ok 全量跑偶发失败根因）。outcome.py BENIGN_TERMINAL_
+# SUBTYPES 修复的回归保护。构造字段对齐实测形态；replay_id 带 synthetic_ 前缀
+# 自证来源，evidence_error_prefix 留空（无生产 error 原文可审计）。
+
+
+def _synthetic_hook_response_cases() -> list[dict]:
+    """构造 2 条 hook_response 回归样本（字段结构同 fetch_rows 输出）。
+
+    - 有产出：Stop hook 回调终态 + CC 正文正常携带（实测 stdout='OK'）→ success
+    - 无产出：到达终态却零正文零动作 → failed + hook_response_no_output
+    source_status/source_exit_code 记录修复前形态（未知 subtype fail-safe 一律
+    判 failed，两形态皆然），供完备性测试的误判证据断言使用。
+    """
+    return [
+        {
+            "replay_id": "synthetic_hook_response_with_output",
+            "run_id": "claude_sdk-synthetic-hook-response-with-output",
+            "backend": "claude_sdk",
+            "source_status": "failed",      # 修复前被未知-subtype fail-safe 误判
+            "source_exit_code": 1,
+            "num_turns": 3,
+            "subtype": "hook_response",
+            "is_error": False,
+            "api_error_status": None,
+            "has_result_text": True,
+            "has_actions": False,
+            "errors": [],
+            "stop_reason": None,
+            "expected": {
+                "exit_code": 0, "outcome": "success", "error_category": None,
+            },
+            "evidence_error_prefix": "",
+        },
+        {
+            "replay_id": "synthetic_hook_response_no_output",
+            "run_id": "claude_sdk-synthetic-hook-response-no-output",
+            "backend": "claude_sdk",
+            "source_status": "failed",      # 修复前判 failed（unknown_subtype）
+            "source_exit_code": 1,
+            "num_turns": 1,
+            "subtype": "hook_response",
+            "is_error": False,
+            "api_error_status": None,
+            "has_result_text": False,
+            "has_actions": False,
+            "errors": [],
+            "stop_reason": None,
+            "expected": {
+                "exit_code": 1, "outcome": "failed",
+                "error_category": "hook_response_no_output",
+            },
+            "evidence_error_prefix": "",
+        },
+    ]
+
 
 def _parse_subtype(error: str | None) -> str:
     """从 error 文本反解 subtype（清洗尾部冒号）。
@@ -154,16 +213,22 @@ def main() -> None:
         fetch_rows(THINKING_TOKENS_IDS)
         + fetch_rows(ERROR_MAX_TURNS_IDS)
         + fetch_rows(AUTH_401_IDS)
+        + _synthetic_hook_response_cases()  # [USER-PATCH: cc-reliability-v2-20260821]
     )
     OUT.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "_source": (
-            "SPEC-CC-SDK-RELIABILITY-V2 §3.2 AC-1-1 回放 fixtures：15 条真实生产记录，"
-            "真实字段（subtype/api_error_status/num_turns/有无正文）只读提取自生产 "
-            "~/.hermes/cli_agents/tasks.db（scripts/extract_replay_fixtures.py，禁止编造）；"
-            "期望判定（expected）是 v2 设计契约：7×thinking_tokens 正常收尾→success、"
-            "1×error_max_turns(num_turns=11,有实质产出)→done_max_turns、"
-            "7×subtype=success+api=401→failed(auth_error)。"
+            "SPEC-CC-SDK-RELIABILITY-V2 §3.2 AC-1-1 回放 fixtures：15 条真实生产记录"
+            "+ 2 条 hook_response 构造回归样本（复审修复）。真实字段"
+            "（subtype/api_error_status/num_turns/有无正文）只读提取自生产 "
+            "~/.hermes/cli_agents/tasks.db（scripts/extract_replay_fixtures.py，真实记录"
+            "禁止编造）；期望判定（expected）是 v2 设计契约：7×thinking_tokens 正常收尾"
+            "→success、1×error_max_turns(num_turns=11,有实质产出)→done_max_turns、"
+            "7×subtype=success+api=401→failed(auth_error)。构造样本（replay_id 带 "
+            "synthetic_ 前缀）：生产 DB 无 subtype=hook_response 记录（实测形态出现在"
+            " test_spawn_real_ok 真实 API 路径：Stop hook 回调终态 + stdout 正文，曾被"
+            "未知-subtype fail-safe 误判 failed），字段对齐实测形态：1×hook_response"
+            "+有产出→success、1×hook_response 零产出→failed(hook_response_no_output)。"
             "移植自 83736a5559 fixture，期望按 v2 语义更新。"
         ),
         "_regen": "venv/bin/python -m cli_agents.scripts.extract_replay_fixtures",

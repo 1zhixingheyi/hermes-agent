@@ -1,7 +1,7 @@
 {
- "_source": "SPEC-CC-SDK-RELIABILITY-V2 §3.2 AC-1-1 回放 fixtures：15 条真实生产记录，真实字段（subtype/api_error_status/num_turns/有无正文）只读提取自生产 ~/.hermes/cli_agents/tasks.db（scripts/extract_replay_fixtures.py，禁止编造）；期望判定（expected）是 v2 设计契约：7×thinking_tokens 正常收尾→success、1×error_max_turns(num_turns=11,有实质产出)→done_max_turns、7×subtype=success+api=401→failed(auth_error)。移植自 83736a5559 fixture，期望按 v2 语义更新。",
+ "_source": "SPEC-CC-SDK-RELIABILITY-V2 §3.2 AC-1-1 回放 fixtures：15 条真实生产记录+ 2 条 hook_response 构造回归样本（复审修复）。真实字段（subtype/api_error_status/num_turns/有无正文）只读提取自生产 ~/.hermes/cli_agents/tasks.db（scripts/extract_replay_fixtures.py，真实记录禁止编造）；期望判定（expected）是 v2 设计契约：7×thinking_tokens 正常收尾→success、1×error_max_turns(num_turns=11,有实质产出)→done_max_turns、7×subtype=success+api=401→failed(auth_error)。构造样本（replay_id 带 synthetic_ 前缀）：生产 DB 无 subtype=hook_response 记录（实测形态出现在 test_spawn_real_ok 真实 API 路径：Stop hook 回调终态 + stdout 正文，曾被未知-subtype fail-safe 误判 failed），字段对齐实测形态：1×hook_response+有产出→success、1×hook_response 零产出→failed(hook_response_no_output)。移植自 83736a5559 fixture，期望按 v2 语义更新。",
  "_regen": "venv/bin/python -m cli_agents.scripts.extract_replay_fixtures",
- "_count": 15,
+ "_count": 17,
  "cases": [
   {
    "replay_id": "d303456405f0",
@@ -317,6 +317,48 @@
     "error_category": "auth_error"
    },
    "evidence_error_prefix": "ClaudeSDK subtype=success api_status=401: Failed to authenticate. API Error: 401"
+  },
+  {
+   "replay_id": "synthetic_hook_response_with_output",
+   "run_id": "claude_sdk-synthetic-hook-response-with-output",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 3,
+   "subtype": "hook_response",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": true,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 0,
+    "outcome": "success",
+    "error_category": null
+   },
+   "evidence_error_prefix": ""
+  },
+  {
+   "replay_id": "synthetic_hook_response_no_output",
+   "run_id": "claude_sdk-synthetic-hook-response-no-output",
+   "backend": "claude_sdk",
+   "source_status": "failed",
+   "source_exit_code": 1,
+   "num_turns": 1,
+   "subtype": "hook_response",
+   "is_error": false,
+   "api_error_status": null,
+   "has_result_text": false,
+   "has_actions": false,
+   "errors": [],
+   "stop_reason": null,
+   "expected": {
+    "exit_code": 1,
+    "outcome": "failed",
+    "error_category": "hook_response_no_output"
+   },
+   "evidence_error_prefix": ""
   }
  ]
 }

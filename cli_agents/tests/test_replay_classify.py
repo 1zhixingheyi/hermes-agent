@@ -6,11 +6,13 @@
 1. 生产回放（G2 / AC-1-1）：fixtures/replay_cases.json 由
    scripts/extract_replay_fixtures.py 从生产 ~/.hermes/cli_agents/tasks.db 只读
    提取的 15 条真实记录（7 thinking_tokens + 1 error_max_turns + 7 个 401 假
-   success），驱动 classify_outcome，断言判定符合 v2 §3.2 期望，15/15。
+   success）+ 2 条 hook_response 构造回归样本（复审修复：生产 DB 无该 subtype
+   记录，实测形态出现在 test_spawn_real_ok 真实 API 路径），驱动
+   classify_outcome，断言判定符合 v2 §3.2 期望，17/17。
 
 2. 分类纯函数单测（AC-1-2 + R-1-3/R-1-4/R-1-5 边界）：未知 error 保留原文判
    失败、thinking_tokens 无产出 → cancelled、error_max_turns 无产出 → failed、
-   401/403/400 覆盖、常量成员。
+   401/403/400 覆盖、常量成员、hook_response 良性终态二分（复审修复）。
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from cli_agents.outcome import (
+    BENIGN_TERMINAL_SUBTYPES,
     INTERMEDIATE_SUBTYPES,
     TERMINAL_SUBTYPES,
     classify_outcome,
@@ -73,21 +76,29 @@ def test_replay_classify_matches_v2_expectation(case):
     )
 
 
-def test_replay_15_of_15_and_category_coverage():
-    """G2 完备性：恰好 15 条，覆盖 v2 §3.2 全部三类期望 + main 曾 8/15 误判的样本。"""
-    assert len(_CASES) == 15
+def test_replay_17_of_17_and_category_coverage():
+    """G2 完备性：恰好 17 条（15 真实 + 2 构造），覆盖 v2 §3.2 全部期望 + main 曾 8/15 误判的样本。"""
+    assert len(_CASES) == 17
     outcomes = {c["expected"]["outcome"] for c in _CASES}
     assert outcomes == {"success", "done_max_turns", "failed"}
-    # 7 thinking_tokens + 1 error_max_turns + 7 auth_401
-    kinds = {"thinking_tokens": 0, "error_max_turns": 0, "auth_401": 0}
+    # 7 thinking_tokens + 1 error_max_turns + 7 auth_401 + 2 hook_response（构造）
+    kinds = {
+        "thinking_tokens": 0, "error_max_turns": 0, "auth_401": 0,
+        "hook_response": 0,
+    }
     for c in _CASES:
         if c["subtype"] == "thinking_tokens":
             kinds["thinking_tokens"] += 1
         elif c["subtype"] == "error_max_turns":
             kinds["error_max_turns"] += 1
+        elif c["subtype"] == "hook_response":
+            kinds["hook_response"] += 1
         elif c["api_error_status"] == 401:
             kinds["auth_401"] += 1
-    assert kinds == {"thinking_tokens": 7, "error_max_turns": 1, "auth_401": 7}
+    assert kinds == {
+        "thinking_tokens": 7, "error_max_turns": 1, "auth_401": 7,
+        "hook_response": 2,
+    }
     # 全部误判样本（source_status=failed / source_exit_code=1）修复后 exit_code 正确
     for c in _CASES:
         if c["source_exit_code"] == 1 and c["expected"]["exit_code"] == 0:
@@ -130,6 +141,14 @@ def test_terminal_subtypes_contains_core_four():
 def test_intermediate_and_terminal_disjoint():
     """中间事件与终态集合不可重叠（否则判定歧义）。"""
     assert INTERMEDIATE_SUBTYPES.isdisjoint(TERMINAL_SUBTYPES)
+
+
+def test_hook_response_is_benign_terminal_disjoint_from_others():
+    """复审修复: hook_response ∈ BENIGN_TERMINAL_SUBTYPES，且与中间/终态集合
+    不相交（重叠会改变规则命中顺序，判定歧义）。"""
+    assert "hook_response" in BENIGN_TERMINAL_SUBTYPES
+    assert BENIGN_TERMINAL_SUBTYPES.isdisjoint(INTERMEDIATE_SUBTYPES)
+    assert BENIGN_TERMINAL_SUBTYPES.isdisjoint(TERMINAL_SUBTYPES)
 
 
 # ── R-1-3 未知 error：fail-safe 判失败 + 原始 error 保留（AC-1-2）──
@@ -222,6 +241,42 @@ def test_error_max_turns_no_output_fails():
     )
     assert o.exit_code == 1 and o.outcome == "failed"
     assert o.error_category == "max_turns_no_output"
+
+
+# ── 复审修复：hook_response 良性终态（Stop hook 回调）─────
+
+def test_hook_response_with_output_is_success():
+    """复审修复: Stop hook 回调终态 + 有正文 → success。
+
+    生产实测 subtype=hook_response + stdout='OK' 曾被未知-subtype fail-safe
+    误判 failed（test_spawn_real_ok 全量跑偶发失败根因）。回归样本见
+    fixtures/replay_cases.json synthetic_hook_response_with_output。
+    """
+    o = classify_outcome(
+        subtype="hook_response", is_error=False, api_error_status=None,
+        errors=[], stop_reason=None,
+        result_text="OK", actions=[], num_turns=3, cost=0.1,
+    )
+    assert o.exit_code == 0 and o.outcome == "success"
+    assert o.error_category is None and o.error_msg is None
+    assert "hook_response" in o.reason
+
+
+def test_hook_response_no_output_fails_with_dedicated_category():
+    """复审修复: hook_response 终态零产出 → failed + hook_response_no_output。
+
+    与中间事件（thinking_tokens）无产出 → cancelled 的区别：hook_response 是
+    真终点信号，零产出属空返回防御语义（failed），不是"流被覆盖、终态未到"
+    的未完成态（cancelled）。回归样本见 synthetic_hook_response_no_output。
+    """
+    o = classify_outcome(
+        subtype="hook_response", is_error=False, api_error_status=None,
+        errors=[], stop_reason=None,
+        result_text="", actions=[], num_turns=1, cost=0.0,
+    )
+    assert o.exit_code == 1 and o.outcome == "failed"
+    assert o.error_category == "hook_response_no_output"
+    assert o.outcome != "cancelled"
 
 
 # ── §1.2 规则单测（401/403/400/execution/errors 提取）──────
