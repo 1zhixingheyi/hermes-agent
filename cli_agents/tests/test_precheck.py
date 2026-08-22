@@ -231,6 +231,30 @@ def test_resolve_provider_config_missing_file(tmp_path, monkeypatch):
     assert cfg["base_url"] == ""
 
 
+# ── [USER-PATCH: cc-reliability-final-20260822] R6 配置指纹 ──
+
+def test_runtime_fingerprint_detects_provider_model_key_change():
+    """R6: base_url / model / api_key 任一变化都改变指纹（Provider 切换检测依据）。"""
+    from cli_agents.precheck import runtime_fingerprint
+    base = {"base_url": "https://openrouter.ai/api/v1",
+            "api_key": "sk-openrouter", "model": "openrouter-model"}
+    f_base = runtime_fingerprint(base)
+    assert runtime_fingerprint(dict(base)) == f_base  # 相同输入 → 相同指纹
+    # base_url 变化（openrouter → deepseek）
+    assert runtime_fingerprint({**base, "base_url": "https://api.deepseek.com/anthropic"}) != f_base
+    # model 变化
+    assert runtime_fingerprint({**base, "model": "deepseek-v4-pro[1m]"}) != f_base
+    # api_key 变化
+    assert runtime_fingerprint({**base, "api_key": "sk-deepseek"}) != f_base
+
+
+def test_runtime_fingerprint_does_not_leak_api_key():
+    """R6: 指纹只哈希 api_key，不落明文（日志/内存中不暴露真实 key）。"""
+    from cli_agents.precheck import runtime_fingerprint
+    fp = runtime_fingerprint({"base_url": "https://x", "api_key": "sk-SUPER-SECRET", "model": "m"})
+    assert "sk-SUPER-SECRET" not in fp
+
+
 # ── executor 集成：预检失败不启动主任务（A3） ────────────────
 
 class _FakePrecheck:

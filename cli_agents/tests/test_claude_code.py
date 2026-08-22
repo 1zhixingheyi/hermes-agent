@@ -371,9 +371,14 @@ def test_spawn_success_builds_artifacts(monkeypatch, tmp_path):
     assert "cc_debug_log" in types
     # session_id 可被 executor 提取
     assert any(a.get("session_id") == "sid-77" for a in out.artifacts)
-    # debug_log path 指向 workdir 下
+    # [USER-PATCH: cc-debug-unified-dir-20260812] 安全路径策略：debug 日志统一存
+    # HERMES_HOME/backups/cc_debug/，不散落 workdir（防敏感日志被误提交进项目仓库）。
+    # 测试对齐该策略：断言 path 指向统一目录 + 文件名符合 claude_code 前缀。
     debug = [a for a in out.artifacts if a.get("type") == "cc_debug_log"][0]
-    assert str(tmp_path) in debug["path"]
+    from hermes_constants import get_hermes_home
+    cc_debug_dir = get_hermes_home() / "backups" / "cc_debug"
+    assert str(cc_debug_dir) in debug["path"]
+    assert "cc_debug_claude_code_" in debug["path"]
 
 
 @pytest.mark.parametrize("stop_reason", ["max_tokens", "error"])

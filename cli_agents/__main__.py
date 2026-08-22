@@ -34,9 +34,23 @@ def _build_executor(config_path: str) -> Executor:
         max_tokens_per_day=cfg.max_tokens_per_day,
     )
     backend = create_backend(cfg)  # [P2-1] 工厂按 cfg.default_backend 选后端
+    # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-5：独立 CLI 接入
+    # 与 cc_agent_tool 相同的 lease/reconciler——不再无 owner/fence 保护运行
+    # （此前直接 python -m cli_agents 始终未注入 LeaseManager）。reconciler 只
+    # 注入对象（executor.reconcile_restart 可显式调用），不启动 daemon、不在
+    # 启动时对账——共享库上其他 owner 的 running 任务不属于本进程的重启语义
+    # （那是 Gateway 单实例的职责，误标会把并发任务的行翻成 interrupted）。
+    import uuid as _uuid
+    from cli_agents.lease import LeaseManager
+    from cli_agents.reconciler import Reconciler
+    lease = LeaseManager(repo)
+    reconciler = Reconciler(repo, lease)
     return Executor(
         backend=backend, repo=repo, guard=guard, trace=trace,
         default_timeout=cfg.default_timeout_seconds,
+        owner_instance_id=f"cli-{_uuid.uuid4().hex[:12]}",
+        lease=lease,
+        reconciler=reconciler,
     )
 
 

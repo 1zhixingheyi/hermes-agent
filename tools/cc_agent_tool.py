@@ -79,7 +79,14 @@ def _ensure_infra() -> None:
             max_tokens_per_task=_config.max_tokens_per_task,
             max_tokens_per_day=_config.max_tokens_per_day,
         )
-        _backend_registry = BackendRegistry(_config)
+        # [USER-PATCH: cc-reliability-final-20260822] R6：BackendRegistry 每次 get()
+        # 经 runtime_config_fn 解析 CC 运行路由（settings.json env）算指纹，检测
+        # Provider/模型变化→只重建受影响 backend，不重启 Gateway。
+        from cli_agents.precheck import resolve_provider_config
+        _backend_registry = BackendRegistry(
+            _config,
+            runtime_config_fn=lambda: resolve_provider_config("~/.claude/settings.json"),
+        )
         logger.info("cc_agent_tool: infra ready (default_backend=%s)", _config.default_backend)
         # [N011: idle-reaper-20260705] 启动空闲进程清理 daemon（幂等，只启动一次）
         _start_idle_reaper()
@@ -152,35 +159,42 @@ def _get_executor(
     [USER-PATCH: cc-sdk-conversation-isolation-20260707]
     常驻 SDK client 是 stateful 的；按 conversation_scope 隔离，防止同 workdir
     不同 conversation_id 共用一个 client。
+
+    [USER-PATCH: cc-reliability-final-20260822] R6：每次任务都经 registry 取
+    backend——registry 内部做 CC 运行配置指纹检查，Provider/模型变化时关闭旧
+    backend 重建；executor 缓存仅在 backend 身份未变时复用，变了就重建。
     """
     _ensure_infra()
     name = backend_name or _config.default_backend
     conversation_scope = conversation_id or "__implicit__"
     key = (name, workdir, conversation_scope)
+    # 每次都经 registry 解析：触发 A6 配置变化检测（重建受影响 backend）
+    backend = _backend_registry.get(name, workdir, conversation_id)
     cached = _executors.get(key)
-    if cached is not None:
+    if cached is not None and getattr(cached, "_backend", None) is backend:
         return cached
     with _lock:
-        if key not in _executors:
-            from cli_agents.executor import Executor
-            backend = _backend_registry.get(name, workdir, conversation_id)
-            _executors[key] = Executor(
-                backend=backend, repo=_repo, guard=_guard, trace=_trace,
-                default_timeout=_config.default_timeout_seconds,
-                # [USER-PATCH: cc-reliability-v2-20260821] 批次2：预检门 + 限流重派
-                # 策略（None 时回退旧行为，向后兼容）。
-                precheck=_precheck,
-                retry=_retry_policy,
-                # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：租约 +
-                # 进程实例身份（fencing/续租）；reconciler 供重启对账入口。
-                owner_instance_id=_owner_instance_id,
-                lease=_lease,
-                reconciler=_reconciler,
-            )
-            logger.info(
-                "cc_agent_tool: executor ready backend=%s workdir=%s conversation_scope=%s",
-                name, workdir, conversation_scope,
-            )
+        cached = _executors.get(key)
+        if cached is not None and getattr(cached, "_backend", None) is backend:
+            return cached
+        from cli_agents.executor import Executor
+        _executors[key] = Executor(
+            backend=backend, repo=_repo, guard=_guard, trace=_trace,
+            default_timeout=_config.default_timeout_seconds,
+            # [USER-PATCH: cc-reliability-v2-20260821] 批次2：预检门 + 限流重派
+            # 策略（None 时回退旧行为，向后兼容）。
+            precheck=_precheck,
+            retry=_retry_policy,
+            # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：租约 +
+            # 进程实例身份（fencing/续租）；reconciler 供重启对账入口。
+            owner_instance_id=_owner_instance_id,
+            lease=_lease,
+            reconciler=_reconciler,
+        )
+        logger.info(
+            "cc_agent_tool: executor ready backend=%s workdir=%s conversation_scope=%s",
+            name, workdir, conversation_scope,
+        )
     return _executors[key]
 
 
@@ -251,7 +265,7 @@ def _alert_feishu(text: str) -> None:
     threading.Thread(target=_run, daemon=True, name="cc-reliability-alert").start()
 
 
-def _redispatch_cc_task(record) -> None:
+def _redispatch_cc_task(record):
     """C3/R-2-3 重派动作：探测恢复后把原任务重新走后台派发路径。
 
     在 RetryProbeScheduler 的后台线程池里被调（不占探测循环、不占 Gateway），
@@ -262,6 +276,11 @@ def _redispatch_cc_task(record) -> None:
 
     批次2 边界：跨进程双派防护是批次3 F7（统一 redispat 入口 + 全局 CAS）；
     本批保证单进程内 claim_for_redispatch 的 at-most-once。
+
+    [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-4：返回
+    DispatchClaimHandle（可完成 handle）——runner 的 started/completed/failed
+    生命周期点 settle，RedispatchGate 的 in-flight claim 随真实进度释放/迁移，
+    不再固定保留 TTL（600s）或永久滞留。
     """
     try:
         ex = _get_executor(record.backend, record.workdir, None)
@@ -271,7 +290,20 @@ def _redispatch_cc_task(record) -> None:
         logger.error("redispatch: executor 解析失败 run_id=%s: %s", record.run_id, exc)
         if _repo is not None:
             _repo.add_event(record.run_id, "redispatch_error", {"error": str(exc)[:300]})
-        return
+        # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-2：handle 创建前的
+        # 前置失败不再吞异常返回 None——None 会被 RedispatchGate.dispatch 当作
+        # 派发成功（报 dispatched 且 in-flight claim 滞留至 TTL，期间该逻辑任务
+        # 的后续重派全被 dispatch_in_progress 堵死）。异常穿透给 gate，由其
+        # except 路径原子释放认领并返回 rejected（真实"未派发"语义，可立即重派）。
+        raise
+
+    from cli_agents.redispatch import (
+        SETTLE_COMPLETED,
+        SETTLE_FAILED,
+        SETTLE_STARTED,
+        DispatchClaimHandle,
+    )
+    handle = DispatchClaimHandle()
 
     task_text = record.task
     workdir = record.workdir
@@ -281,6 +313,8 @@ def _redispatch_cc_task(record) -> None:
     logical_task_id = getattr(record, "logical_task_id", None) or old_run_id
 
     def _runner() -> dict:
+        handle.settle(SETTLE_STARTED)
+        ok = False
         try:
             with lock:
                 out = ex.execute(
@@ -289,6 +323,7 @@ def _redispatch_cc_task(record) -> None:
                     use_default_timeout=False,  # 后台不限时（与 _dispatch_background 一致）
                     logical_task_id=logical_task_id,  # [USER-PATCH: cc-reliability-v2-20260821] 批次3 F7
                 )
+            ok = True
         except Exception as exc:  # noqa: BLE001
             import traceback
             logger.exception("redispatch _runner crashed")
@@ -298,6 +333,9 @@ def _redispatch_cc_task(record) -> None:
                 "summary": traceback.format_exc()[-500:],
                 "api_calls": None, "duration_seconds": None,
             }
+        finally:
+            # A2-2：runner 终局（成功/失败）→ claim 释放（token 匹配在 gate 侧）
+            handle.settle(SETTLE_COMPLETED if ok else SETTLE_FAILED)
         return {
             "status": "completed" if (out.exit_code == 0 and not out.error) else "error",
             "run_id": out.run_id,
@@ -318,8 +356,8 @@ def _redispatch_cc_task(record) -> None:
     except ImportError as exc:
         # 退路：async_delegation 不可用时直接在调度器线程池跑（仍是后台线程）
         logger.warning("redispatch 退路（无 async_delegation: %s）——线程池直跑", exc)
-        _runner()
-        return
+        _runner()  # runner 内部自带 started/completed·failed settle
+        return handle
 
     result = dispatch_async_delegation(
         goal=f"CC 限流恢复重派: {task_text[:80]}",
@@ -336,6 +374,9 @@ def _redispatch_cc_task(record) -> None:
         if _repo is not None:
             _repo.add_event(old_run_id, "redispatch_error",
                             {"error": str(result.get("error"))[:300]})
+        # A2-2：容量拒绝 = runner 永不跑 → settle failed 释放 claim（不留 600s）
+        handle.settle(SETTLE_FAILED)
+    return handle
 
 
 # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：统一派发门封装。

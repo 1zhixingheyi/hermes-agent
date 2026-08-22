@@ -58,6 +58,10 @@ class TaskRecord:
     status: str
     workdir: str | None = None
     pid: int | None = None
+    # [USER-PATCH: cc-reliability-a2-20260822] PID 复用防护：Linux /proc/<pid>/stat
+    # 的 starttime（进程身份，防旧 worker 退出后 PID 被无关进程复用仍被误判存活）。
+    # 非 Linux / 读取失败时为 None（退化回"仅 PID 存在"判定）。
+    pid_starttime: int | None = None
     exit_code: int | None = None
     cost_usd: float | None = None
     input_tokens: int = 0
@@ -128,12 +132,17 @@ class TaskRepository:
     PG 不可达时静默降级（只写 SQLite），不阻塞主链路。
     """
 
-    def __init__(self, db_path: str | Path, pg_dsn: str | None = None):
+    def __init__(self, db_path: str | Path, pg_dsn: str | None = None,
+                 sqlite_busy_timeout_s: float = 5.0):
         # [USER-PATCH: db-path-expanduser-20260805]
         # 必须 expanduser！否则 sqlite3.connect 和 Path.mkdir 不展开 '~'，
         # 会按进程 cwd 字面创建 '~' 目录（Gateway cwd=~/.hermes → 嵌套路径）。
         self._db_path = str(Path(db_path).expanduser())
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2：busy timeout 可注入——
+        # executor 租约认领有限重试时，每跳等待应与重试预算匹配（默认 5s 保持
+        # 原行为；测试/短重试链注入小值）。
+        self._busy_timeout_s = float(sqlite_busy_timeout_s)
         self._init_schema()
         self._pg = None
         if pg_dsn:
@@ -181,7 +190,7 @@ class TaskRepository:
                 pass
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path)
+        conn = sqlite3.connect(self._db_path, timeout=self._busy_timeout_s)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -216,6 +225,8 @@ class TaskRepository:
         ("lease_expires_at", "ALTER TABLE tasks ADD COLUMN lease_expires_at TEXT"),
         ("attempt_started_at", "ALTER TABLE tasks ADD COLUMN attempt_started_at TEXT"),
         ("fencing_token", "ALTER TABLE tasks ADD COLUMN fencing_token INTEGER DEFAULT 0"),
+        # [USER-PATCH: cc-reliability-a2-20260822] PID 复用防护：进程 starttime 身份。
+        ("pid_starttime", "ALTER TABLE tasks ADD COLUMN pid_starttime INTEGER"),
     )
 
     def _ensure_trace_columns(self, c: sqlite3.Connection) -> None:
@@ -237,6 +248,7 @@ class TaskRepository:
                     workdir TEXT,
                     status TEXT NOT NULL,
                     pid INTEGER,
+                    pid_starttime INTEGER,
                     exit_code INTEGER,
                     cost_usd REAL,
                     input_tokens INTEGER DEFAULT 0,
@@ -366,6 +378,12 @@ class TaskRepository:
         # token 写终态会被拒（AC-F7-4 幂等产出：不覆盖新 attempt 状态）。返回
         # rowcount>0 表示写入生效；expected_fence=None 时行为与旧版一致。
         expected_fence: int | None = None,
+        # [USER-PATCH: cc-reliability-a2-20260822] A2-1 跨 attempt fence：终态/结果/
+        # PID/续租写入必须校验 status=running + owner，且终态转换原子失效旧 fence。
+        # expected_status/expected_owner 为 None 时跳过对应守卫（向后兼容）。
+        expected_status: str | None = None,
+        expected_owner: str | None = None,
+        pid_starttime: int | None = None,
     ) -> bool:
         sets: list[str] = ["status = ?"]
         args: list[Any] = [status]
@@ -376,20 +394,34 @@ class TaskRepository:
             if pid is not None:
                 sets.append("pid = ?")
                 args.append(pid)
+            if pid_starttime is not None:
+                sets.append("pid_starttime = ?")
+                args.append(pid_starttime)
         if status in _TERMINAL:
             sets.append("finished_at = ?")
             args.append(_now_iso())
+            # [USER-PATCH: cc-reliability-a2-20260822] 终态转换原子失效旧 fence：
+            # fencing_token+1 使旧 worker 复活后持旧 token 写回（结果/状态/续租）
+            # 全部被 CAS 拒——即使某一写路径漏了 status='running' 守卫也兜底。
+            if expected_fence is not None:
+                sets.append("fencing_token = fencing_token + 1")
         if error is not None:
             sets.append("error = ?")
             args.append(error)
         args.append(run_id)
-        fence_sql = ""
+        where = "run_id=?"
+        if expected_status is not None:
+            where += " AND status=?"
+            args.append(expected_status)
+        if expected_owner is not None:
+            where += " AND owner_instance_id=?"
+            args.append(expected_owner)
         if expected_fence is not None:
-            fence_sql = " AND fencing_token=?"
+            where += " AND fencing_token=?"
             args.append(expected_fence)
         with self._conn() as c:
             cur = c.execute(
-                f"UPDATE tasks SET {', '.join(sets)} WHERE run_id=?" + fence_sql, args
+                f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", args
             )
             ok = cur.rowcount > 0
         # [USER-PATCH: ops-pg-dual-write-20260805] PG 镜像（sets 内 ? 改 %s）
@@ -414,19 +446,30 @@ class TaskRepository:
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 fencing：带 expected_fence
         # 时结果写入受 fence 守卫（AC-F7-4：旧 worker 复活不得覆盖新 attempt 正文）。
         expected_fence: int | None = None,
+        # [USER-PATCH: cc-reliability-a2-20260822] A2-1：结果写入必须 status=running
+        # + owner + fence 全匹配——旧 worker 复活写自己的已终态 rid1 被拒（不覆盖
+        # num_turns/exit_code/usage）。expected_status/expected_owner=None 时跳过守卫。
+        expected_status: str | None = None,
+        expected_owner: str | None = None,
     ) -> bool:
-        fence_sql = ""
         args: list[Any] = [exit_code, cost_usd, input_tokens, output_tokens,
                            cache_read_tokens, num_turns, cc_debug_log_path,
                            outcome, outcome_reason, run_id]
+        where = "run_id=?"
+        if expected_status is not None:
+            where += " AND status=?"
+            args.append(expected_status)
+        if expected_owner is not None:
+            where += " AND owner_instance_id=?"
+            args.append(expected_owner)
         if expected_fence is not None:
-            fence_sql = " AND fencing_token=?"
+            where += " AND fencing_token=?"
             args.append(expected_fence)
         with self._conn() as c:
             cur = c.execute(
                 "UPDATE tasks SET exit_code=?, cost_usd=?, input_tokens=?, "
                 "output_tokens=?, cache_read_tokens=?, num_turns=?, cc_debug_log_path=?, "
-                "outcome=?, outcome_reason=? WHERE run_id=?" + fence_sql,
+                "outcome=?, outcome_reason=? WHERE " + where,
                 args,
             )
             ok = cur.rowcount > 0
@@ -561,40 +604,55 @@ class TaskRepository:
         owner_instance_id: str,
         lease_expires_at: str,
     ) -> int:
-        """§4: 在 running 任务上写 attempt 元数据 + 初始租约 + fence=1。
+        """§4: 在 running 任务上写 attempt 元数据 + 初始租约 + 单调 fencing token。
 
         executor 在 guard reserve（标 running）后调用。返回初始 fencing_token。
+
+        [USER-PATCH: cc-reliability-final-20260822] fencing token 不再重置为 1——
+        而是取同一 logical_task_id 下历史 attempt 的 MAX(fencing_token)+1，保证
+        attempt N+1 严格大于 attempt N（同一 SQL 语句原子完成，防 ABA：旧 worker
+        复活后持旧 fence 写新 attempt 被 CAS 拒）。
+
         Why rowcount 校验：UPDATE 未命中（任务不在 running——被并发终态化/认领）
-        时若仍返回 fence=1，调用方会拿假 fence 写结果全部被拒；这里直接抛错，
+        时若仍返回假 fence，调用方会拿假 fence 写结果全部被拒；这里直接抛错，
         executor 捕获后降级为无租约旧路径（不阻断执行）。
         """
         with self._conn() as c:
             cur = c.execute(
                 "UPDATE tasks SET attempt_id=?, logical_task_id=?, "
                 "owner_instance_id=?, lease_expires_at=?, attempt_started_at=?, "
-                "fencing_token=1 WHERE run_id=? AND status='running'",
+                "fencing_token=(SELECT COALESCE(MAX(fencing_token), 0) + 1 "
+                "              FROM tasks WHERE logical_task_id=?) "
+                "WHERE run_id=? AND status='running'",
                 (attempt_id, logical_task_id, owner_instance_id,
-                 lease_expires_at, _now_iso(), run_id),
+                 lease_expires_at, _now_iso(), logical_task_id, run_id),
             )
             if cur.rowcount != 1:
                 raise RuntimeError(
                     f"start_attempt 未命中 running 任务 run_id={run_id} "
                     f"(rowcount={cur.rowcount})"
                 )
-        return 1
+            row = c.execute(
+                "SELECT fencing_token FROM tasks WHERE run_id=?", (run_id,),
+            ).fetchone()
+        return int(row[0]) if row else 1
 
     def renew_lease(
         self, run_id: str, *, owner_instance_id: str, expected_fence: int,
         new_lease_expires_at: str,
     ) -> int | None:
-        """§4: 续租（全 CAS）——仅 owner 且 fence 匹配时续期，fencing_token+1。
+        """§4: 续租（全 CAS）——仅 owner 且 fence 匹配且 status=running 时续期，
+        fencing_token+1。
 
-        旧 worker（fence 已被接管方递增）续租被拒返回 None。成功返回新 fence。
+        旧 worker（fence 已被接管方递增）续租被拒返回 None。终态行（status 非
+        running，如 interrupted_by_restart/aborted/expired）同样被拒——[USER-PATCH:
+        cc-reliability-a2-20260822] A2-1：旧 worker 不得给已终态的自己续租拿新 fence。
+        成功返回新 fence。
         """
         with self._conn() as c:
             cur = c.execute(
                 "UPDATE tasks SET lease_expires_at=?, fencing_token=fencing_token+1 "
-                "WHERE run_id=? AND owner_instance_id=? AND fencing_token=?",
+                "WHERE run_id=? AND owner_instance_id=? AND fencing_token=? AND status='running'",
                 (new_lease_expires_at, run_id, owner_instance_id, expected_fence),
             )
             if cur.rowcount != 1:
@@ -621,6 +679,20 @@ class TaskRepository:
             ).fetchone()
         return row is not None
 
+    # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-4：F7 去重检查
+    # 必须查"任一活跃 attempt"而非只看最新一行——"最新 attempt 已终态、更早
+    # attempt 仍活跃"（reconcile/接管竞态窗口）时，只看 latest 会漏判放行重复
+    # 派发。返回最新的一条活跃行（拒绝载荷要带 attempt_id/status/started_at）。
+    def find_active_by_logical(self, logical_task_id: str) -> TaskRecord | None:
+        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        with self._conn() as c:
+            row = c.execute(
+                f"SELECT * FROM tasks WHERE logical_task_id=? AND status IN ({placeholders}) "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (logical_task_id, *ACTIVE_ATTEMPT_STATUSES),
+            ).fetchone()
+        return _row_to_record(row) if row else None
+
     def reject_redispatch(
         self, *, logical_task_id: str, source: str, detail: str = "",
     ) -> TaskRecord | None:
@@ -637,24 +709,61 @@ class TaskRepository:
             })
         return active
 
-    def mark_expired(self, run_id: str, *, detail: str) -> None:
-        """§4 reconciler: 租约过期且 worker 进程仍活着 → 标 expired（终态）。
-        只标记+通知，不 kill、不改写他人任务。"""
-        with self._conn() as c:
-            c.execute(
-                "UPDATE tasks SET status='expired', error=?, finished_at=? "
-                "WHERE run_id=? AND status='running'",
-                (detail, _now_iso(), run_id),
-            )
+    def _transition_terminal_cas(
+        self, run_id: str, status: str, *,
+        error: str | None = None,
+        expected_status: str = "running",
+        expected_owner: str | None = None,
+        expected_fence: int | None = None,
+    ) -> bool:
+        """[USER-PATCH: cc-reliability-final-20260822] reconciler 专用强 CAS 终态转移。
 
-    def mark_interrupted_by_restart(self, run_id: str, *, detail: str) -> None:
-        """§4 重启对账: 不假装无损续跑——running 任务标 interrupted_by_restart 并通知。"""
+        仅当 status/owner/fence 全部匹配扫描时刻的值时才落终态；任一不匹配
+        （任务被接管 / 被并发终态化 / fence 已被续租递增）则写入失败返回 False，
+        调用方据此跳过终态化。expected_owner/expected_fence 为 None 时跳过对应
+        守卫（向后兼容旧库无 owner/fence 的行）。
+
+        [USER-PATCH: cc-reliability-a2-20260822] A2-1：终态转换原子失效旧 fence
+        ——SET 里 fencing_token+1，旧 worker 复活持扫描时刻的旧 token 写回被拒。
+        """
+        sets = ["status=?", "error=?", "finished_at=?", "fencing_token=fencing_token+1"]
+        args: list[Any] = [status, error or "", _now_iso(), run_id, expected_status]
+        where = "run_id=? AND status=?"
+        if expected_owner is not None:
+            where += " AND owner_instance_id=?"
+            args.append(expected_owner)
+        if expected_fence is not None:
+            where += " AND fencing_token=?"
+            args.append(expected_fence)
         with self._conn() as c:
-            c.execute(
-                "UPDATE tasks SET status='interrupted_by_restart', error=?, finished_at=? "
-                "WHERE run_id=? AND status='running'",
-                (detail, _now_iso(), run_id),
+            cur = c.execute(
+                f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", args,
             )
+            return cur.rowcount > 0
+
+    def mark_expired(
+        self, run_id: str, *, detail: str,
+        expected_owner: str | None = None,
+        expected_fence: int | None = None,
+    ) -> bool:
+        """§4 reconciler: 租约过期且 worker 进程仍活着 → 标 expired（终态）。
+        只标记+通知，不 kill、不改写他人任务。带 owner/fence CAS。"""
+        return self._transition_terminal_cas(
+            run_id, "expired", error=detail, expected_status="running",
+            expected_owner=expected_owner, expected_fence=expected_fence,
+        )
+
+    def mark_interrupted_by_restart(
+        self, run_id: str, *, detail: str,
+        expected_owner: str | None = None,
+        expected_fence: int | None = None,
+    ) -> bool:
+        """§4 重启对账: 不假装无损续跑——running 任务标 interrupted_by_restart 并通知。
+        带 owner/fence CAS。"""
+        return self._transition_terminal_cas(
+            run_id, "interrupted_by_restart", error=detail, expected_status="running",
+            expected_owner=expected_owner, expected_fence=expected_fence,
+        )
 
     # ── 事件表（C5/R-2-6：probe_ok/probe_fail/redispatched/abandoned 等）──
 
@@ -773,6 +882,7 @@ def _row_to_record(row: sqlite3.Row) -> TaskRecord:
     return TaskRecord(
         run_id=row["run_id"], backend=row["backend"], task=row["task"],
         status=row["status"], workdir=row["workdir"], pid=row["pid"],
+        pid_starttime=_col("pid_starttime"),
         exit_code=row["exit_code"], cost_usd=row["cost_usd"],
         input_tokens=row["input_tokens"] or 0,
         output_tokens=row["output_tokens"] or 0,

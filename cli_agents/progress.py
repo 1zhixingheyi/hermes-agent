@@ -57,15 +57,36 @@ def fmt_ts(dt: datetime) -> str:
 
 
 def parse_ts(raw: str | None) -> datetime | None:
+    """[USER-PATCH: cc-reliability-final-20260822] 统一时间戳解析：一律转 UTC。
+
+    支持三种输入，全部归一为 aware UTC：
+    - 显式 offset（"2026-08-22 10:00:00+08:00"）→ astimezone 换算到 UTC；
+    - `Z` 后缀（"2026-08-22T10:00:00Z"）→ 归一为 +00:00；
+    - naive UTC（"2026-08-22 10:00:00"，repo 旧格式）→ 视为 UTC（无换算）。
+    旧实现用 `.replace(tzinfo=utc)` 处理显式 offset，会把 +08:00 的墙钟时间
+    直接贴成 UTC（10:00+08:00 误判成 10:00 UTC，应为 02:00 UTC）——已修正。
+    """
     if not raw:
         return None
-    try:
-        # repo 存的是 UTC 无时区后缀；防御带时区的 ISO（外部写入）
-        return datetime.fromisoformat(raw).replace(tzinfo=timezone.utc) \
-            if "T" in raw or "+" in raw[10:] \
-            else datetime.strptime(raw, _TS_FORMAT).replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
+    s = raw.strip()
+    if not s:
         return None
+    try:
+        # 'Z' → '+00:00'（3.11 fromisoformat 已支持 Z，显式归一更稳，兼容旧解释器）
+        if s.endswith("Z") or s.endswith("z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+    except (TypeError, ValueError):
+        # 兜底旧格式（naive "%Y-%m-%d %H:%M:%S"）：fromisoformat 覆盖不到时再试
+        try:
+            dt = datetime.strptime(s, _TS_FORMAT)
+        except (TypeError, ValueError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)  # naive → 视为 UTC
+    else:
+        dt = dt.astimezone(timezone.utc)  # 显式 offset → 统一转 UTC
+    return dt
 
 
 class ProgressTracker:

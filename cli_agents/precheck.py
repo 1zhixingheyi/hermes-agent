@@ -131,6 +131,19 @@ def provider_name(base_url: str) -> str:
         return base_url
 
 
+def runtime_fingerprint(cfg: dict[str, str]) -> str:
+    """[USER-PATCH: cc-reliability-final-20260822] R6：CC 运行配置指纹。
+
+    后端注册表据此检测 Provider/模型变化（A6）。只哈希 api_key、不落明文；
+    base_url / model / sha256(api_key) 任一变化都改变指纹 → 触发受影响
+    backend 重建（不重启 Gateway）。cfg 缺项按 "" 处理。
+    """
+    key_digest = hashlib.sha256(
+        (cfg.get("api_key") or "").encode("utf-8")
+    ).hexdigest()[:16]
+    return f"{cfg.get('base_url', '')}|{cfg.get('model', '')}|{key_digest}"
+
+
 def _classify_error_body(body: str) -> str | None:
     low = body.lower()
     for marker in _RATE_LIMIT_BODY_MARKERS:

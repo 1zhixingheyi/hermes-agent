@@ -125,6 +125,63 @@ def is_pid_alive(pid: int) -> bool:
     return str(pid) in r.stdout
 
 
+# [USER-PATCH: cc-reliability-a2-20260822] PID 复用防护：仅查 PID 存在会被复用
+# 的无关进程误判为"原 worker 仍存活"，导致记录长期 running 阻塞 redispatch。
+# 用 /proc/<pid>/stat 的 starttime（进程身份：同一 PID 复用后 starttime 必变）
+# 做等强 identity 校验。非 Linux / 读取失败返回 None（退化回"仅 PID 存在"）。
+def _parse_stat_starttime(data: bytes) -> int | None:
+    """解析 /proc/<pid>/stat 原始字节 → 第 22 字段 starttime（clock ticks since boot）。
+
+    comm 字段（第 2 字段）可能含空格/括号，故取最后一个 ')' 之后的部分再按空白
+    切分；rest[0]=字段 3（state），starttime=字段 22 → rest[19]。解析失败返回 None。
+    """
+    try:
+        text = data.decode("ascii", errors="replace")
+    except Exception:  # noqa: BLE001 — 解码失败按不可读处理
+        return None
+    rp = text.rfind(")")
+    if rp == -1:
+        return None
+    rest = text[rp + 1:].split()
+    if len(rest) < 20:
+        return None
+    try:
+        return int(rest[19])
+    except ValueError:
+        return None
+
+
+def read_pid_starttime(pid: int) -> int | None:
+    """读 Linux /proc/<pid>/stat 第 22 字段 starttime（clock ticks since boot）。
+
+    返回 None 表示不可读（非 POSIX / 进程已死 / 解析失败）。
+    """
+    if not _has_proc():
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return _parse_stat_starttime(data)
+
+
+def pid_identity_matches(pid: int, expected_starttime: int | None) -> bool:
+    """进程身份校验：PID 存在且 starttime 匹配（等强 identity）。
+
+    expected_starttime 为 None 时退化为 is_pid_alive（仅存在性）。starttime 不同
+    （PID 被无关进程复用）→ False，即使 PID 仍存在。
+    """
+    if expected_starttime is None:
+        return is_pid_alive(pid)
+    try:
+        expected = int(expected_starttime)
+    except (TypeError, ValueError):
+        return is_pid_alive(pid)
+    actual = read_pid_starttime(pid)
+    return actual is not None and actual == expected
+
+
 def reap(repo: TaskRepository) -> int:
     """启动时回收孤儿：running 任务的 pid 若活→kill，全部标 aborted。返回回收数。
 

@@ -46,6 +46,17 @@ class Executor:
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 reconciler（§5.1）：
         # None=不跑对账（旧行为）。
         reconciler: "Reconciler | None" = None,
+        # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-5：租约认领
+        # 失败的有限重试参数（可靠性启用时 fail-closed，见 execute 内）。
+        lease_start_attempts: int = 3,
+        lease_retry_backoff_s: float = 0.2,
+        # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化 barrier 总时限
+        # （心跳线程阻塞在 in-flight renew 时等待其退出的上限；超时则拒绝以可能
+        # 过期的 fence 写终态，见 execute 的 fail 路径）。
+        heartbeat_finalize_timeout_s: float = 30.0,
+        # 心跳续租间隔；None=LeaseHeartbeat 默认（lease_seconds/3）。回归测试注入
+        # 小值以确定性驱动 in-flight renew 与 stop 的交错。
+        heartbeat_interval_s: float | None = None,
     ) -> None:
         self._backend = backend
         self._repo = repo
@@ -57,6 +68,12 @@ class Executor:
         self._owner_instance_id = owner_instance_id
         self._lease = lease
         self._reconciler = reconciler
+        self._lease_start_attempts = max(1, lease_start_attempts)
+        self._lease_retry_backoff_s = max(0.0, lease_retry_backoff_s)
+        self._heartbeat_finalize_timeout_s = max(0.0, heartbeat_finalize_timeout_s)
+        self._heartbeat_interval_s = (
+            None if heartbeat_interval_s is None else max(0.01, heartbeat_interval_s)
+        )
 
     def reap_on_start(self) -> int:
         """启动时收孤儿（红线④）。第一期 repo 通常无 running，空跑。"""
@@ -170,26 +187,92 @@ class Executor:
             if session_to_pass is None and conversation_id and self._looks_like_session_id(conversation_id):
                 session_to_pass = conversation_id
 
-        # [P0-2] backend Popen 后经 on_pid 即刻补 pid（running 已由 reserve 标记）；
-        # spawn 进行中崩溃留下的孤儿，reaper 启动时能按 pid 精确 kill（红线①+④）。
-        def _on_pid(pid: int) -> None:
-            self._repo.update_status(run_id, "running", pid=pid)
-
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约：guard reserve 后
-        # 在 running 任务上写 attempt 元数据 + 初始租约 + fence=1（§5.1）。
+        # 在 running 任务上写 attempt 元数据 + 初始租约 + 单调 fencing token（§5.1）。
         # fence 用于结束时结果写入守卫（防旧 worker 复活覆盖）。fence_holder[0]
-        # 随续租递增（闭包与结尾共享最新值）。
+        # 随续租递增（heartbeat 与结尾共享最新值）。
         fence_holder: list[int] | None = None
+        owner: str | None = None
+        heartbeat = None
         if self._lease is not None:
             owner = self._owner_instance_id or "unknown-owner"
             logical = logical_task_id or run_id
-            try:
-                _attempt_id, fence = self._lease.start(
-                    run_id, logical_task_id=logical, owner_instance_id=owner,
+            # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-5：租约
+            # 认领失败 fail-closed——可靠性启用（lease 非 None）时，start_attempt
+            # 因 SQLite 锁/CAS miss/其他 DB 异常失败，不再仅 warning 后无 owner/
+            # fence 继续调 backend。有限重试（瞬态 SQLite 锁常几跳内恢复）后仍
+            # 失败 → 落明确失败终态 + 事件 + trace，拒绝执行。终态写入尽力而为
+            # （DB 本身异常时可能也失败——此时任务行留 running，由 reconciler/
+            # reap 按 PID 身份收口，绝不无保护执行）。
+            last_lease_exc: Exception | None = None
+            for attempt_no in range(self._lease_start_attempts):
+                try:
+                    _attempt_id, fence = self._lease.start(
+                        run_id, logical_task_id=logical, owner_instance_id=owner,
+                    )
+                    fence_holder = [fence]
+                    # [USER-PATCH: cc-reliability-final-20260822] R2：后台租约心跳——
+                    # 基于真实 worker 生命周期续租，独立于模型消息流。subprocess 后端
+                    # 长静默阶段（无消息事件）也不再因租约过期被 reconciler 误标。
+                    from cli_agents.lease import LeaseHeartbeat
+                    heartbeat = LeaseHeartbeat(
+                        self._lease, run_id, owner, fence_holder=fence_holder,
+                        interval_s=self._heartbeat_interval_s,
+                    )
+                    heartbeat.start()
+                    last_lease_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001 — 计入重试，最终 fail-closed
+                    last_lease_exc = exc
+                    heartbeat = None
+                    logger.warning(
+                        "start_attempt 失败（第 %d/%d 次）run_id=%s: %s",
+                        attempt_no + 1, self._lease_start_attempts, run_id, exc,
+                    )
+                    if attempt_no < self._lease_start_attempts - 1:
+                        time.sleep(self._lease_retry_backoff_s * (attempt_no + 1))
+            if last_lease_exc is not None:
+                err = (f"lease_claim_failed: {type(last_lease_exc).__name__}: "
+                       f"{last_lease_exc}")
+                logger.error(
+                    "execute 租约认领失败（fail-closed）run_id=%s: %s", run_id, err,
                 )
-                fence_holder = [fence]
-            except Exception as exc:  # noqa: BLE001 — 租约失败不阻断执行
-                logger.warning("start_attempt 失败 run_id=%s: %s", run_id, exc)
+                try:
+                    self._repo.update_status(run_id, "failed", error=err)
+                except Exception as exc:  # noqa: BLE001 — 终态尽力写，DB 异常不掩盖拒绝
+                    logger.error(
+                        "lease_claim_failed 终态写入也失败 run_id=%s: %s", run_id, exc,
+                    )
+                try:
+                    self._repo.add_event(run_id, "lease_claim_failed", {
+                        "error": err[:300],
+                        "attempts": self._lease_start_attempts,
+                    })
+                except Exception:  # noqa: BLE001 — 同上，尽力写
+                    pass
+                self._trace.write({
+                    "run_id": run_id, "backend": self._backend.backend_name,
+                    "exit_code": -1, "status": "failed", "error": err,
+                    "workdir": workdir, "conversation_id": conversation_id,
+                })
+                return SpawnOutput(run_id=run_id, exit_code=-1, error=err)
+
+        # [P0-2] backend Popen 后经 on_pid 即刻补 pid + 进程 starttime（running 已
+        # 由 reserve 标记）；spawn 进行中崩溃留下的孤儿，reaper 启动时能按 pid 精确
+        # kill（红线①+④）。
+        # [USER-PATCH: cc-reliability-a2-20260822] PID 复用防护 + fence 守卫：
+        # - 记录 /proc/<pid>/stat starttime，reconciler 用 (pid,starttime) 校验身份；
+        # - expected_status='running' + owner + fence 守卫——旧 worker 复活迟到的
+        #   on_pid 不得把已终态行翻回 running（也不得覆盖新 attempt 的 pid）。
+        def _on_pid(pid: int) -> None:
+            starttime = process_guard.read_pid_starttime(pid)
+            fence = fence_holder[0] if fence_holder is not None else None
+            self._repo.update_status(
+                run_id, "running", pid=pid, pid_starttime=starttime,
+                # 无 lease 路径无 fence → 不守卫（向后兼容旧测试/旧部署）
+                expected_status="running" if fence is not None else None,
+                expected_fence=fence, expected_owner=owner,
+            )
 
         # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 观测挂件（B1/B2）：
         # spawn 开始即初始化观测列；backend 消息流经 on_event 刷新 phase/
@@ -198,49 +281,68 @@ class Executor:
         from cli_agents.progress import ProgressTracker
         tracker = ProgressTracker(self._repo, run_id)
         tracker.on_start()
-        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：消息流同时续租——
-        # 有事件=活着=自动续租（SDK 常驻后端长任务不会因租约过期被 reconciler
-        # 误标 expired）。fence_holder[0] 跟踪最新 fence（renew 成功后更新），
-        # 避免闭包持旧值二次续租失配。
-        if fence_holder is not None:
-            _orig_on_event = tracker.on_event
 
-            def _on_event_wrapper(evt: dict) -> None:
-                _orig_on_event(evt)
-                try:
-                    if self._lease is not None and self._owner_instance_id:
-                        new_fence = self._lease.renew(
-                            run_id, owner_instance_id=self._owner_instance_id,
-                            expected_fence=fence_holder[0],
-                        )
-                        if new_fence is not None:
-                            fence_holder[0] = new_fence
-                except Exception:  # noqa: BLE001 — 续租失败不打断消息流
-                    pass
-
-            tracker.on_event = _on_event_wrapper  # type: ignore[method-assign]
-
-        # spawn（backend 内部 Popen + timeout + kill_process_tree）
+        # spawn（backend 内部 Popen + timeout + kill_process_tree）。心跳线程在
+        # finally 里必停（含 spawn 抛异常的路径），保证无线程泄漏。
         effective_timeout = (
             timeout
             if timeout is not None
             else (self._default_timeout if use_default_timeout else None)
         )
         t0 = time.monotonic()
-        out = self._backend.spawn(
-            task,
-            run_id=run_id,
-            workdir=workdir,
-            allowed_tools=allowed_tools,
-            max_turns=max_turns if max_turns is not None else 200,  # [USER-PATCH: cc-no-timeout-20260708] 20→200，对齐"预算已移除"决策
-            max_budget_usd=max_budget_usd if max_budget_usd is not None else 1.0,
-            timeout=effective_timeout,
-            session_id=session_to_pass,
-            force_new=(conversation_id == "__new__"),  # [N009: force-new-fix-20260705] __new__ 强制 backend 重建 client
-            on_pid=_on_pid,
-            on_event=tracker.on_event,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
-        )
+        # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化 barrier 结果
+        # （finally 里赋值——spawn 抛异常时 barrier 先收口、异常继续向上传播，
+        # 不吞不换）。
+        hb_finalized = True
+        try:
+            out = self._backend.spawn(
+                task,
+                run_id=run_id,
+                workdir=workdir,
+                allowed_tools=allowed_tools,
+                max_turns=max_turns if max_turns is not None else 200,  # [USER-PATCH: cc-no-timeout-20260708] 20→200，对齐"预算已移除"决策
+                max_budget_usd=max_budget_usd if max_budget_usd is not None else 1.0,
+                timeout=effective_timeout,
+                session_id=session_to_pass,
+                force_new=(conversation_id == "__new__"),  # [N009: force-new-fix-20260705] __new__ 强制 backend 重建 client
+                on_pid=_on_pid,
+                on_event=tracker.on_event,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
+            )
+        finally:
+            if heartbeat is not None:
+                # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化与
+                # 心跳建立真正 barrier——drain 等心跳线程完全退出后才返回。线程
+                # 已死 ⇒ 无 in-flight renew 再推进 DB fence，且最后一次成功 renew
+                # 的 fence 已同步进 fence_holder（lease._loop 协议），下方终态
+                # 写入用的就是当前 fence。旧实现忽略 stop() 返回值，in-flight
+                # renew 在 stop 后提交会把 executor 手里的 fence 变旧 → 写入全被
+                # CAS 拒（"调用方成功、DB 仍 running"）。
+                hb_finalized = heartbeat.drain(
+                    total_timeout=self._heartbeat_finalize_timeout_s,
+                )
         duration_ms = int((time.monotonic() - t0) * 1000)
+        if not hb_finalized:
+            # barrier 超限（心跳线程仍阻塞在 renew，DB 层 hang）：以当前 holder
+            # 写终态会与未来某次 renew 提交交错、可能再被 CAS 拒——绝不假报成功。
+            # 行保持 running 由 reconciler 按租约过期收口；调用方拿到明确失败。
+            err = (
+                "heartbeat_finalization_timeout: 心跳线程未能在 "
+                f"{self._heartbeat_finalize_timeout_s:.0f}s 内退出，拒绝以可能"
+                f"过期的 fence 写终态 run_id={run_id}"
+            )
+            logger.error("execute 心跳最终化 barrier 超时 run_id=%s", run_id)
+            try:
+                self._repo.add_event(run_id, "heartbeat_finalization_timeout", {
+                    "timeout_s": self._heartbeat_finalize_timeout_s,
+                })
+            except Exception as exc:  # noqa: BLE001 — 事件尽力写，不掩盖失败返回
+                logger.error("heartbeat_finalization_timeout 事件写入失败: %s", exc)
+            self._trace.write({
+                "run_id": run_id, "backend": self._backend.backend_name,
+                "exit_code": -1, "status": "failed", "error": err,
+                "workdir": workdir, "conversation_id": conversation_id,
+            })
+            return SpawnOutput(run_id=run_id, exit_code=-1, error=err)
 
         # 映射 SpawnOutput → repo status + result
         status = self._map_status(out)
@@ -260,7 +362,13 @@ class Executor:
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 fencing：带 expected_fence
         # 写结果——若租约已被接管（fence 不匹配），写入被拒（旧 worker 复活不覆盖
         # 新 attempt 正文，AC-F7-4 幂等产出）。用 fence_holder[0]（续租后的最新值）。
+        # [USER-PATCH: cc-reliability-a2-20260822] A2-1：结果/状态写入必须
+        # status='running' + owner + fence 全匹配——旧 worker 复活写自己已终态的
+        # rid1 被拒（不把 interrupted_by_restart 翻回 done）。
         fence_arg = fence_holder[0] if fence_holder is not None else None
+        # 只有 lease 路径（fence_arg 非 None）才有"旧 worker 复活写自己 rid1"的
+        # 跨 attempt 竞争；无 lease 路径保持旧语义（expected_status=None 不守卫）。
+        expected_status = "running" if fence_arg is not None else None
         result_ok = self._repo.update_result(
             run_id,
             exit_code=out.exit_code,
@@ -273,9 +381,13 @@ class Executor:
             outcome=outcome_fields["outcome"],
             outcome_reason=outcome_fields["reason"],
             expected_fence=fence_arg,
+            expected_status=expected_status,
+            expected_owner=owner,
         )
         status_ok = self._repo.update_status(run_id, status, error=out.error,
-                                             expected_fence=fence_arg)
+                                             expected_fence=fence_arg,
+                                             expected_status=expected_status,
+                                             expected_owner=owner)
         if (fence_arg is not None) and (not result_ok or not status_ok):
             # 幂等产出防御：fence 不匹配说明本 attempt 已被接管/终态由他方写入，
             # 只追加事件，不覆盖正文。
