@@ -290,7 +290,12 @@ def _redispatch_cc_task(record):
         logger.error("redispatch: executor 解析失败 run_id=%s: %s", record.run_id, exc)
         if _repo is not None:
             _repo.add_event(record.run_id, "redispatch_error", {"error": str(exc)[:300]})
-        return None
+        # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-2：handle 创建前的
+        # 前置失败不再吞异常返回 None——None 会被 RedispatchGate.dispatch 当作
+        # 派发成功（报 dispatched 且 in-flight claim 滞留至 TTL，期间该逻辑任务
+        # 的后续重派全被 dispatch_in_progress 堵死）。异常穿透给 gate，由其
+        # except 路径原子释放认领并返回 rejected（真实"未派发"语义，可立即重派）。
+        raise
 
     from cli_agents.redispatch import (
         SETTLE_COMPLETED,

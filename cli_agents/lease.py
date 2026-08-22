@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
 from datetime import timedelta
 from typing import Callable
@@ -143,13 +144,17 @@ class LeaseHeartbeat:
                         self._run_id,
                     )
                     return
-                # [USER-PATCH: cc-reliability-a2-20260822] 停止请求后不再写回 fence
-                # ——in-flight 的 renew 可能恰在 stop() 后完成，此时必须放弃写回，
-                # 保证"停止后绝不再续租"。
-                if self._stop.is_set():
-                    return
+                # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：成功 renew
+                # 后必须先把新 fence 同步进 holder，再响应 stop——in-flight 的
+                # renew 可能恰在 stop() 之后才提交并把 DB fence 推进；若此时放弃
+                # 写回，executor 将持旧 fence 写结果/终态、全被 CAS 拒（"调用方
+                # 成功、DB 仍 running"）。写回只是共享内存同步、不构成续租：stop
+                # 已置位时本循环随即返回，绝无下一轮 renew（"停止后绝不再续租"
+                # 语义不变，见下方 stop 检查）。
                 with self._fence_lock:
                     self._fence_holder[0] = new_fence
+                if self._stop.is_set():
+                    return
             except Exception as exc:  # noqa: BLE001 — 单次续租失败不杀心跳循环
                 logger.warning("LeaseHeartbeat renew error run_id=%s: %s",
                                self._run_id, exc)
@@ -171,3 +176,25 @@ class LeaseHeartbeat:
             self._thread = None
             return True
         return False
+
+    def drain(self, total_timeout: float = 30.0) -> bool:
+        """[USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化 barrier——
+        停止心跳并等待线程完全退出（分段 join 直至总时限）。
+
+        True 时调用方可安全写终态：线程已死 ⇒ 无 in-flight renew 再推进 DB fence，
+        且 _loop 协议保证最后一次成功 renew 的 fence 已同步进 fence_holder——以
+        holder 当前值写入即使用当前 fence。False=超时线程仍阻塞（DB 层 hang），
+        调用方不得写终态（写入会与未来某次 renew 提交交错），必须显式失败。
+        """
+        self._stop.set()
+        deadline = time.monotonic() + max(0.0, total_timeout)
+        while True:
+            thread = self._thread
+            if thread is None:
+                return True
+            thread.join(timeout=0.25)
+            if not thread.is_alive():
+                self._thread = None
+                return True
+            if time.monotonic() >= deadline:
+                return False

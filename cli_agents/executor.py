@@ -50,6 +50,13 @@ class Executor:
         # 失败的有限重试参数（可靠性启用时 fail-closed，见 execute 内）。
         lease_start_attempts: int = 3,
         lease_retry_backoff_s: float = 0.2,
+        # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化 barrier 总时限
+        # （心跳线程阻塞在 in-flight renew 时等待其退出的上限；超时则拒绝以可能
+        # 过期的 fence 写终态，见 execute 的 fail 路径）。
+        heartbeat_finalize_timeout_s: float = 30.0,
+        # 心跳续租间隔；None=LeaseHeartbeat 默认（lease_seconds/3）。回归测试注入
+        # 小值以确定性驱动 in-flight renew 与 stop 的交错。
+        heartbeat_interval_s: float | None = None,
     ) -> None:
         self._backend = backend
         self._repo = repo
@@ -63,6 +70,10 @@ class Executor:
         self._reconciler = reconciler
         self._lease_start_attempts = max(1, lease_start_attempts)
         self._lease_retry_backoff_s = max(0.0, lease_retry_backoff_s)
+        self._heartbeat_finalize_timeout_s = max(0.0, heartbeat_finalize_timeout_s)
+        self._heartbeat_interval_s = (
+            None if heartbeat_interval_s is None else max(0.01, heartbeat_interval_s)
+        )
 
     def reap_on_start(self) -> int:
         """启动时收孤儿（红线④）。第一期 repo 通常无 running，空跑。"""
@@ -206,6 +217,7 @@ class Executor:
                     from cli_agents.lease import LeaseHeartbeat
                     heartbeat = LeaseHeartbeat(
                         self._lease, run_id, owner, fence_holder=fence_holder,
+                        interval_s=self._heartbeat_interval_s,
                     )
                     heartbeat.start()
                     last_lease_exc = None
@@ -278,6 +290,10 @@ class Executor:
             else (self._default_timeout if use_default_timeout else None)
         )
         t0 = time.monotonic()
+        # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化 barrier 结果
+        # （finally 里赋值——spawn 抛异常时 barrier 先收口、异常继续向上传播，
+        # 不吞不换）。
+        hb_finalized = True
         try:
             out = self._backend.spawn(
                 task,
@@ -294,8 +310,39 @@ class Executor:
             )
         finally:
             if heartbeat is not None:
-                heartbeat.stop()
+                # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化与
+                # 心跳建立真正 barrier——drain 等心跳线程完全退出后才返回。线程
+                # 已死 ⇒ 无 in-flight renew 再推进 DB fence，且最后一次成功 renew
+                # 的 fence 已同步进 fence_holder（lease._loop 协议），下方终态
+                # 写入用的就是当前 fence。旧实现忽略 stop() 返回值，in-flight
+                # renew 在 stop 后提交会把 executor 手里的 fence 变旧 → 写入全被
+                # CAS 拒（"调用方成功、DB 仍 running"）。
+                hb_finalized = heartbeat.drain(
+                    total_timeout=self._heartbeat_finalize_timeout_s,
+                )
         duration_ms = int((time.monotonic() - t0) * 1000)
+        if not hb_finalized:
+            # barrier 超限（心跳线程仍阻塞在 renew，DB 层 hang）：以当前 holder
+            # 写终态会与未来某次 renew 提交交错、可能再被 CAS 拒——绝不假报成功。
+            # 行保持 running 由 reconciler 按租约过期收口；调用方拿到明确失败。
+            err = (
+                "heartbeat_finalization_timeout: 心跳线程未能在 "
+                f"{self._heartbeat_finalize_timeout_s:.0f}s 内退出，拒绝以可能"
+                f"过期的 fence 写终态 run_id={run_id}"
+            )
+            logger.error("execute 心跳最终化 barrier 超时 run_id=%s", run_id)
+            try:
+                self._repo.add_event(run_id, "heartbeat_finalization_timeout", {
+                    "timeout_s": self._heartbeat_finalize_timeout_s,
+                })
+            except Exception as exc:  # noqa: BLE001 — 事件尽力写，不掩盖失败返回
+                logger.error("heartbeat_finalization_timeout 事件写入失败: %s", exc)
+            self._trace.write({
+                "run_id": run_id, "backend": self._backend.backend_name,
+                "exit_code": -1, "status": "failed", "error": err,
+                "workdir": workdir, "conversation_id": conversation_id,
+            })
+            return SpawnOutput(run_id=run_id, exit_code=-1, error=err)
 
         # 映射 SpawnOutput → repo status + result
         status = self._map_status(out)
