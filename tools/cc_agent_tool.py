@@ -79,7 +79,14 @@ def _ensure_infra() -> None:
             max_tokens_per_task=_config.max_tokens_per_task,
             max_tokens_per_day=_config.max_tokens_per_day,
         )
-        _backend_registry = BackendRegistry(_config)
+        # [USER-PATCH: cc-reliability-final-20260822] R6：BackendRegistry 每次 get()
+        # 经 runtime_config_fn 解析 CC 运行路由（settings.json env）算指纹，检测
+        # Provider/模型变化→只重建受影响 backend，不重启 Gateway。
+        from cli_agents.precheck import resolve_provider_config
+        _backend_registry = BackendRegistry(
+            _config,
+            runtime_config_fn=lambda: resolve_provider_config("~/.claude/settings.json"),
+        )
         logger.info("cc_agent_tool: infra ready (default_backend=%s)", _config.default_backend)
         # [N011: idle-reaper-20260705] 启动空闲进程清理 daemon（幂等，只启动一次）
         _start_idle_reaper()
@@ -152,35 +159,42 @@ def _get_executor(
     [USER-PATCH: cc-sdk-conversation-isolation-20260707]
     常驻 SDK client 是 stateful 的；按 conversation_scope 隔离，防止同 workdir
     不同 conversation_id 共用一个 client。
+
+    [USER-PATCH: cc-reliability-final-20260822] R6：每次任务都经 registry 取
+    backend——registry 内部做 CC 运行配置指纹检查，Provider/模型变化时关闭旧
+    backend 重建；executor 缓存仅在 backend 身份未变时复用，变了就重建。
     """
     _ensure_infra()
     name = backend_name or _config.default_backend
     conversation_scope = conversation_id or "__implicit__"
     key = (name, workdir, conversation_scope)
+    # 每次都经 registry 解析：触发 A6 配置变化检测（重建受影响 backend）
+    backend = _backend_registry.get(name, workdir, conversation_id)
     cached = _executors.get(key)
-    if cached is not None:
+    if cached is not None and getattr(cached, "_backend", None) is backend:
         return cached
     with _lock:
-        if key not in _executors:
-            from cli_agents.executor import Executor
-            backend = _backend_registry.get(name, workdir, conversation_id)
-            _executors[key] = Executor(
-                backend=backend, repo=_repo, guard=_guard, trace=_trace,
-                default_timeout=_config.default_timeout_seconds,
-                # [USER-PATCH: cc-reliability-v2-20260821] 批次2：预检门 + 限流重派
-                # 策略（None 时回退旧行为，向后兼容）。
-                precheck=_precheck,
-                retry=_retry_policy,
-                # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：租约 +
-                # 进程实例身份（fencing/续租）；reconciler 供重启对账入口。
-                owner_instance_id=_owner_instance_id,
-                lease=_lease,
-                reconciler=_reconciler,
-            )
-            logger.info(
-                "cc_agent_tool: executor ready backend=%s workdir=%s conversation_scope=%s",
-                name, workdir, conversation_scope,
-            )
+        cached = _executors.get(key)
+        if cached is not None and getattr(cached, "_backend", None) is backend:
+            return cached
+        from cli_agents.executor import Executor
+        _executors[key] = Executor(
+            backend=backend, repo=_repo, guard=_guard, trace=_trace,
+            default_timeout=_config.default_timeout_seconds,
+            # [USER-PATCH: cc-reliability-v2-20260821] 批次2：预检门 + 限流重派
+            # 策略（None 时回退旧行为，向后兼容）。
+            precheck=_precheck,
+            retry=_retry_policy,
+            # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：租约 +
+            # 进程实例身份（fencing/续租）；reconciler 供重启对账入口。
+            owner_instance_id=_owner_instance_id,
+            lease=_lease,
+            reconciler=_reconciler,
+        )
+        logger.info(
+            "cc_agent_tool: executor ready backend=%s workdir=%s conversation_scope=%s",
+            name, workdir, conversation_scope,
+        )
     return _executors[key]
 
 
