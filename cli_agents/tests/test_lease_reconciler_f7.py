@@ -618,10 +618,12 @@ def test_f7_stale_inflight_claim_overridden():
     gate = _gate(repo, calls, notes)
     gate.dispatch(logical_task_id="L4", source=SOURCE_MANUAL, payload={})
     # 手工把认龄拨到超过 TTL（模拟提交链丢失、行永远没出现）
-    gate._inflight["L4"] -= 601.0
+    # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2：claim 从 float 时刻改为
+    # _InflightClaim(token, claimed_at)——拨表改走属性。
+    gate._inflight["L4"].claimed_at -= 601.0
     out = gate.dispatch(logical_task_id="L4", source=SOURCE_MANUAL, payload={})
     assert out["status"] == "dispatched"
-    assert len(calls) == 2  # 陈旧认领被覆盖，允许重派
+    assert len(calls) == 2  # 陈旧认领被覆盖（惰性清扫），允许重派
 
 
 # ── Executor 集成（租约自动记账 + logical_task_id 流转）────────

@@ -46,6 +46,10 @@ class Executor:
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 reconciler（§5.1）：
         # None=不跑对账（旧行为）。
         reconciler: "Reconciler | None" = None,
+        # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-5：租约认领
+        # 失败的有限重试参数（可靠性启用时 fail-closed，见 execute 内）。
+        lease_start_attempts: int = 3,
+        lease_retry_backoff_s: float = 0.2,
     ) -> None:
         self._backend = backend
         self._repo = repo
@@ -57,6 +61,8 @@ class Executor:
         self._owner_instance_id = owner_instance_id
         self._lease = lease
         self._reconciler = reconciler
+        self._lease_start_attempts = max(1, lease_start_attempts)
+        self._lease_retry_backoff_s = max(0.0, lease_retry_backoff_s)
 
     def reap_on_start(self) -> int:
         """启动时收孤儿（红线④）。第一期 repo 通常无 running，空跑。"""
@@ -180,21 +186,64 @@ class Executor:
         if self._lease is not None:
             owner = self._owner_instance_id or "unknown-owner"
             logical = logical_task_id or run_id
-            try:
-                _attempt_id, fence = self._lease.start(
-                    run_id, logical_task_id=logical, owner_instance_id=owner,
+            # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-5：租约
+            # 认领失败 fail-closed——可靠性启用（lease 非 None）时，start_attempt
+            # 因 SQLite 锁/CAS miss/其他 DB 异常失败，不再仅 warning 后无 owner/
+            # fence 继续调 backend。有限重试（瞬态 SQLite 锁常几跳内恢复）后仍
+            # 失败 → 落明确失败终态 + 事件 + trace，拒绝执行。终态写入尽力而为
+            # （DB 本身异常时可能也失败——此时任务行留 running，由 reconciler/
+            # reap 按 PID 身份收口，绝不无保护执行）。
+            last_lease_exc: Exception | None = None
+            for attempt_no in range(self._lease_start_attempts):
+                try:
+                    _attempt_id, fence = self._lease.start(
+                        run_id, logical_task_id=logical, owner_instance_id=owner,
+                    )
+                    fence_holder = [fence]
+                    # [USER-PATCH: cc-reliability-final-20260822] R2：后台租约心跳——
+                    # 基于真实 worker 生命周期续租，独立于模型消息流。subprocess 后端
+                    # 长静默阶段（无消息事件）也不再因租约过期被 reconciler 误标。
+                    from cli_agents.lease import LeaseHeartbeat
+                    heartbeat = LeaseHeartbeat(
+                        self._lease, run_id, owner, fence_holder=fence_holder,
+                    )
+                    heartbeat.start()
+                    last_lease_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001 — 计入重试，最终 fail-closed
+                    last_lease_exc = exc
+                    heartbeat = None
+                    logger.warning(
+                        "start_attempt 失败（第 %d/%d 次）run_id=%s: %s",
+                        attempt_no + 1, self._lease_start_attempts, run_id, exc,
+                    )
+                    if attempt_no < self._lease_start_attempts - 1:
+                        time.sleep(self._lease_retry_backoff_s * (attempt_no + 1))
+            if last_lease_exc is not None:
+                err = (f"lease_claim_failed: {type(last_lease_exc).__name__}: "
+                       f"{last_lease_exc}")
+                logger.error(
+                    "execute 租约认领失败（fail-closed）run_id=%s: %s", run_id, err,
                 )
-                fence_holder = [fence]
-                # [USER-PATCH: cc-reliability-final-20260822] R2：后台租约心跳——
-                # 基于真实 worker 生命周期续租，独立于模型消息流。subprocess 后端
-                # 长静默阶段（无消息事件）也不再因租约过期被 reconciler 误标。
-                from cli_agents.lease import LeaseHeartbeat
-                heartbeat = LeaseHeartbeat(
-                    self._lease, run_id, owner, fence_holder=fence_holder,
-                )
-                heartbeat.start()
-            except Exception as exc:  # noqa: BLE001 — 租约失败不阻断执行
-                logger.warning("start_attempt 失败 run_id=%s: %s", run_id, exc)
+                try:
+                    self._repo.update_status(run_id, "failed", error=err)
+                except Exception as exc:  # noqa: BLE001 — 终态尽力写，DB 异常不掩盖拒绝
+                    logger.error(
+                        "lease_claim_failed 终态写入也失败 run_id=%s: %s", run_id, exc,
+                    )
+                try:
+                    self._repo.add_event(run_id, "lease_claim_failed", {
+                        "error": err[:300],
+                        "attempts": self._lease_start_attempts,
+                    })
+                except Exception:  # noqa: BLE001 — 同上，尽力写
+                    pass
+                self._trace.write({
+                    "run_id": run_id, "backend": self._backend.backend_name,
+                    "exit_code": -1, "status": "failed", "error": err,
+                    "workdir": workdir, "conversation_id": conversation_id,
+                })
+                return SpawnOutput(run_id=run_id, exit_code=-1, error=err)
 
         # [P0-2] backend Popen 后经 on_pid 即刻补 pid + 进程 starttime（running 已
         # 由 reserve 标记）；spawn 进行中崩溃留下的孤儿，reaper 启动时能按 pid 精确

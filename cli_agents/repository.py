@@ -132,12 +132,17 @@ class TaskRepository:
     PG 不可达时静默降级（只写 SQLite），不阻塞主链路。
     """
 
-    def __init__(self, db_path: str | Path, pg_dsn: str | None = None):
+    def __init__(self, db_path: str | Path, pg_dsn: str | None = None,
+                 sqlite_busy_timeout_s: float = 5.0):
         # [USER-PATCH: db-path-expanduser-20260805]
         # 必须 expanduser！否则 sqlite3.connect 和 Path.mkdir 不展开 '~'，
         # 会按进程 cwd 字面创建 '~' 目录（Gateway cwd=~/.hermes → 嵌套路径）。
         self._db_path = str(Path(db_path).expanduser())
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2：busy timeout 可注入——
+        # executor 租约认领有限重试时，每跳等待应与重试预算匹配（默认 5s 保持
+        # 原行为；测试/短重试链注入小值）。
+        self._busy_timeout_s = float(sqlite_busy_timeout_s)
         self._init_schema()
         self._pg = None
         if pg_dsn:
@@ -185,7 +190,7 @@ class TaskRepository:
                 pass
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path)
+        conn = sqlite3.connect(self._db_path, timeout=self._busy_timeout_s)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -673,6 +678,20 @@ class TaskRepository:
                 "LIMIT 1", (logical_task_id, *ACTIVE_ATTEMPT_STATUSES),
             ).fetchone()
         return row is not None
+
+    # [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-4：F7 去重检查
+    # 必须查"任一活跃 attempt"而非只看最新一行——"最新 attempt 已终态、更早
+    # attempt 仍活跃"（reconcile/接管竞态窗口）时，只看 latest 会漏判放行重复
+    # 派发。返回最新的一条活跃行（拒绝载荷要带 attempt_id/status/started_at）。
+    def find_active_by_logical(self, logical_task_id: str) -> TaskRecord | None:
+        placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        with self._conn() as c:
+            row = c.execute(
+                f"SELECT * FROM tasks WHERE logical_task_id=? AND status IN ({placeholders}) "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (logical_task_id, *ACTIVE_ATTEMPT_STATUSES),
+            ).fetchone()
+        return _row_to_record(row) if row else None
 
     def reject_redispatch(
         self, *, logical_task_id: str, source: str, detail: str = "",

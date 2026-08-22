@@ -265,7 +265,7 @@ def _alert_feishu(text: str) -> None:
     threading.Thread(target=_run, daemon=True, name="cc-reliability-alert").start()
 
 
-def _redispatch_cc_task(record) -> None:
+def _redispatch_cc_task(record):
     """C3/R-2-3 重派动作：探测恢复后把原任务重新走后台派发路径。
 
     在 RetryProbeScheduler 的后台线程池里被调（不占探测循环、不占 Gateway），
@@ -276,6 +276,11 @@ def _redispatch_cc_task(record) -> None:
 
     批次2 边界：跨进程双派防护是批次3 F7（统一 redispat 入口 + 全局 CAS）；
     本批保证单进程内 claim_for_redispatch 的 at-most-once。
+
+    [USER-PATCH: cc-reliability-a2-2-20260822] A2-2 Codex Major-4：返回
+    DispatchClaimHandle（可完成 handle）——runner 的 started/completed/failed
+    生命周期点 settle，RedispatchGate 的 in-flight claim 随真实进度释放/迁移，
+    不再固定保留 TTL（600s）或永久滞留。
     """
     try:
         ex = _get_executor(record.backend, record.workdir, None)
@@ -285,7 +290,15 @@ def _redispatch_cc_task(record) -> None:
         logger.error("redispatch: executor 解析失败 run_id=%s: %s", record.run_id, exc)
         if _repo is not None:
             _repo.add_event(record.run_id, "redispatch_error", {"error": str(exc)[:300]})
-        return
+        return None
+
+    from cli_agents.redispatch import (
+        SETTLE_COMPLETED,
+        SETTLE_FAILED,
+        SETTLE_STARTED,
+        DispatchClaimHandle,
+    )
+    handle = DispatchClaimHandle()
 
     task_text = record.task
     workdir = record.workdir
@@ -295,6 +308,8 @@ def _redispatch_cc_task(record) -> None:
     logical_task_id = getattr(record, "logical_task_id", None) or old_run_id
 
     def _runner() -> dict:
+        handle.settle(SETTLE_STARTED)
+        ok = False
         try:
             with lock:
                 out = ex.execute(
@@ -303,6 +318,7 @@ def _redispatch_cc_task(record) -> None:
                     use_default_timeout=False,  # 后台不限时（与 _dispatch_background 一致）
                     logical_task_id=logical_task_id,  # [USER-PATCH: cc-reliability-v2-20260821] 批次3 F7
                 )
+            ok = True
         except Exception as exc:  # noqa: BLE001
             import traceback
             logger.exception("redispatch _runner crashed")
@@ -312,6 +328,9 @@ def _redispatch_cc_task(record) -> None:
                 "summary": traceback.format_exc()[-500:],
                 "api_calls": None, "duration_seconds": None,
             }
+        finally:
+            # A2-2：runner 终局（成功/失败）→ claim 释放（token 匹配在 gate 侧）
+            handle.settle(SETTLE_COMPLETED if ok else SETTLE_FAILED)
         return {
             "status": "completed" if (out.exit_code == 0 and not out.error) else "error",
             "run_id": out.run_id,
@@ -332,8 +351,8 @@ def _redispatch_cc_task(record) -> None:
     except ImportError as exc:
         # 退路：async_delegation 不可用时直接在调度器线程池跑（仍是后台线程）
         logger.warning("redispatch 退路（无 async_delegation: %s）——线程池直跑", exc)
-        _runner()
-        return
+        _runner()  # runner 内部自带 started/completed·failed settle
+        return handle
 
     result = dispatch_async_delegation(
         goal=f"CC 限流恢复重派: {task_text[:80]}",
@@ -350,6 +369,9 @@ def _redispatch_cc_task(record) -> None:
         if _repo is not None:
             _repo.add_event(old_run_id, "redispatch_error",
                             {"error": str(result.get("error"))[:300]})
+        # A2-2：容量拒绝 = runner 永不跑 → settle failed 释放 claim（不留 600s）
+        handle.settle(SETTLE_FAILED)
+    return handle
 
 
 # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §5.2 F7：统一派发门封装。
