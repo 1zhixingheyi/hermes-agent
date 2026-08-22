@@ -561,27 +561,38 @@ class TaskRepository:
         owner_instance_id: str,
         lease_expires_at: str,
     ) -> int:
-        """§4: 在 running 任务上写 attempt 元数据 + 初始租约 + fence=1。
+        """§4: 在 running 任务上写 attempt 元数据 + 初始租约 + 单调 fencing token。
 
         executor 在 guard reserve（标 running）后调用。返回初始 fencing_token。
+
+        [USER-PATCH: cc-reliability-final-20260822] fencing token 不再重置为 1——
+        而是取同一 logical_task_id 下历史 attempt 的 MAX(fencing_token)+1，保证
+        attempt N+1 严格大于 attempt N（同一 SQL 语句原子完成，防 ABA：旧 worker
+        复活后持旧 fence 写新 attempt 被 CAS 拒）。
+
         Why rowcount 校验：UPDATE 未命中（任务不在 running——被并发终态化/认领）
-        时若仍返回 fence=1，调用方会拿假 fence 写结果全部被拒；这里直接抛错，
+        时若仍返回假 fence，调用方会拿假 fence 写结果全部被拒；这里直接抛错，
         executor 捕获后降级为无租约旧路径（不阻断执行）。
         """
         with self._conn() as c:
             cur = c.execute(
                 "UPDATE tasks SET attempt_id=?, logical_task_id=?, "
                 "owner_instance_id=?, lease_expires_at=?, attempt_started_at=?, "
-                "fencing_token=1 WHERE run_id=? AND status='running'",
+                "fencing_token=(SELECT COALESCE(MAX(fencing_token), 0) + 1 "
+                "              FROM tasks WHERE logical_task_id=?) "
+                "WHERE run_id=? AND status='running'",
                 (attempt_id, logical_task_id, owner_instance_id,
-                 lease_expires_at, _now_iso(), run_id),
+                 lease_expires_at, _now_iso(), logical_task_id, run_id),
             )
             if cur.rowcount != 1:
                 raise RuntimeError(
                     f"start_attempt 未命中 running 任务 run_id={run_id} "
                     f"(rowcount={cur.rowcount})"
                 )
-        return 1
+            row = c.execute(
+                "SELECT fencing_token FROM tasks WHERE run_id=?", (run_id,),
+            ).fetchone()
+        return int(row[0]) if row else 1
 
     def renew_lease(
         self, run_id: str, *, owner_instance_id: str, expected_fence: int,
