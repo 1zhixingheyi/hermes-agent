@@ -143,14 +143,31 @@ class LeaseHeartbeat:
                         self._run_id,
                     )
                     return
+                # [USER-PATCH: cc-reliability-a2-20260822] 停止请求后不再写回 fence
+                # ——in-flight 的 renew 可能恰在 stop() 后完成，此时必须放弃写回，
+                # 保证"停止后绝不再续租"。
+                if self._stop.is_set():
+                    return
                 with self._fence_lock:
                     self._fence_holder[0] = new_fence
             except Exception as exc:  # noqa: BLE001 — 单次续租失败不杀心跳循环
                 logger.warning("LeaseHeartbeat renew error run_id=%s: %s",
                                self._run_id, exc)
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 5.0) -> bool:
+        """停止心跳。True=线程已退出；False=超时仍未退出（保留引用，可再次 join）。
+
+        [USER-PATCH: cc-reliability-a2-20260822] A2-1：join 超时不强清 _thread——
+        阻塞在 renew() 的线程仍存活时必须保留引用（可再次 stop/join 收口），绝不把
+        "假成功"当退出；_stop 一经 set 不再 clear，线程从阻塞恢复后看到 stop 即退出，
+        不会再续租。
+        """
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
+        thread = self._thread
+        if thread is None:
+            return True
+        thread.join(timeout=timeout)
+        if not thread.is_alive():
             self._thread = None
+            return True
+        return False

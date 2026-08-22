@@ -63,6 +63,52 @@ def create_backend(
     raise ValueError(f"未知 backend: {name!r}（支持: {', '.join(SUPPORTED_BACKENDS)}）")
 
 
+class _TrackedLock:
+    """[USER-PATCH: cc-reliability-a2-20260822] 带引用计数的串行锁（execution lock）。
+
+    包一层 threading.Lock：acquire 前 +1（含等待者）、release 后 -1。registry 借此
+    知道某个 key 的锁当前有没有 holder/waiter——配置变化时只关闭"没人引用"的旧
+    backend，绝不替换/关闭仍有 holder/waiter 的锁（否则同 conversation 会并发）。
+    锁对象 per-key 稳定（永不替换），保证同 conversation 始终串行。
+    """
+
+    __slots__ = ("_lock", "_registry", "_key")
+
+    def __init__(self, registry: "BackendRegistry", key: tuple) -> None:
+        self._lock = threading.Lock()
+        self._registry = registry
+        self._key = key
+
+    def __enter__(self) -> "_TrackedLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.release()
+        return False
+
+    def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
+        self._registry._on_lock_ref(self._key, +1)
+        try:
+            if timeout is not None and timeout >= 0:
+                ok = self._lock.acquire(blocking, timeout)
+            else:
+                ok = self._lock.acquire(blocking)
+        except BaseException:
+            self._registry._on_lock_ref(self._key, -1)
+            raise
+        if not ok:
+            self._registry._on_lock_ref(self._key, -1)
+        return ok
+
+    def release(self) -> None:
+        self._registry._on_lock_ref(self._key, -1)
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
 class BackendRegistry:
     """多后端实例池 + 生命周期管理（按 (name, workdir, conversation_scope) 维度池化）。
 
@@ -84,10 +130,15 @@ class BackendRegistry:
         self._config = config
         self._runtime_config_fn = runtime_config_fn
         self._backends: dict[tuple[str, str | None, str], BackendBase] = {}
-        self._locks: dict[tuple[str, str | None, str], threading.Lock] = {}
+        self._locks: dict[tuple[str, str | None, str], _TrackedLock] = {}
         self._last_used: dict[tuple[str, str | None, str], float] = {}
         # key -> 创建该 backend 时的运行配置指纹（None=无变化检测）
         self._fingerprints: dict[tuple[str, str | None, str], str | None] = {}
+        # [USER-PATCH: cc-reliability-a2-20260822] A2-1 热重载：
+        # _refs = per-key 锁引用计数（holder+waiter）；_draining = 被替换但仍被
+        # 引用的旧 backend（refs 归零时才 close）。
+        self._refs: dict[tuple[str, str | None, str], int] = {}
+        self._draining: dict[tuple[str, str | None, str], list[BackendBase]] = {}
         self._lock = threading.Lock()
 
     def _resolve_runtime(self) -> tuple[str | None, dict[str, str] | None]:
@@ -126,26 +177,38 @@ class BackendRegistry:
         [USER-PATCH: cc-reliability-final-20260822] R6：每次 get 先解析 CC 运行
         配置指纹，与创建该 backend 时的指纹比对——变了就关闭旧实例、以当前配置
         重建（只关本次 key 的实例，不重启 Gateway、不影响其他 workdir）。
+
+        [USER-PATCH: cc-reliability-a2-20260822] A2-1 热重载：
+        - 配置解析在 self._lock 内做（消除 TOCTOU：慢线程读旧配置不得在另一线程
+          建好新 generation 后把它回滚成旧 model）。
+        - 配置变化时若旧 backend 仍被引用（_refs>0，有任务在跑/在等锁）→ 标记
+          draining 不关闭；refs 归零后才 close。绝不替换 execution lock。
         """
         key = self._key(name, workdir, conversation_id)
-        fingerprint, runtime_cfg = self._resolve_runtime()
         with self._lock:
+            # 配置解析 + 指纹计算在锁内（TOCTOU 修复）
+            fingerprint, runtime_cfg = self._resolve_runtime()
             cached = self._backends.get(key)
             if cached is not None and fingerprint is not None \
                     and self._fingerprints.get(key) != fingerprint:
-                # 受影响 backend：关闭旧实例，下面以新配置重建
+                # 受影响 backend：旧实例若无人引用则立即关闭；有人引用则 draining
                 logger.info(
                     "BackendRegistry: CC 运行配置变化，重建 backend=%s workdir=%s",
                     key[0], workdir,
                 )
-                self._close_one(key, cached)
+                if self._refs.get(key, 0) > 0:
+                    self._draining.setdefault(key, []).append(cached)
+                else:
+                    self._close_one(key, cached)
                 self._backends.pop(key, None)
                 cached = None
             if key not in self._backends:
                 self._backends[key] = create_backend(
                     self._config, key[0], runtime_config=runtime_cfg,
                 )
-                self._locks[key] = threading.Lock()
+                # 锁 per-key 稳定：只有首次创建（或 close 清空后）才建，配置变化不替换
+                if key not in self._locks:
+                    self._locks[key] = _TrackedLock(self, key)
                 self._fingerprints[key] = fingerprint
                 logger.info(
                     "BackendRegistry: created backend=%s workdir=%s conversation_scope=%s",
@@ -168,13 +231,32 @@ class BackendRegistry:
         name: str | None = None,
         workdir: str | None = None,
         conversation_id: str | None = None,
-    ) -> threading.Lock:
-        """取 (backend, workdir, conversation_id) 的串行锁（同 conversation 防串话）。"""
+    ) -> _TrackedLock:
+        """取 (backend, workdir, conversation_id) 的串行锁（同 conversation 防串话）。
+
+        [USER-PATCH: cc-reliability-a2-20260822] 返回 _TrackedLock（per-key 稳定、
+        带引用计数），配置变化绝不替换有 holder/waiter 的锁——同 conversation 始终串行。
+        """
         key = self._key(name, workdir, conversation_id)
         with self._lock:
             if key not in self._locks:
-                self._locks[key] = threading.Lock()
+                self._locks[key] = _TrackedLock(self, key)
             return self._locks[key]
+
+    def _on_lock_ref(self, key: tuple, delta: int) -> None:
+        """锁引用计数变化（acquire +1 / release -1）；归零时关闭 draining 旧 backend。
+
+        [USER-PATCH: cc-reliability-a2-20260822] A2-1：配置变化标记 draining 的旧
+        backend，只有在最后一个 holder/waiter 释放锁后才 close——旧任务完成后才 close。
+        """
+        with self._lock:
+            n = self._refs.get(key, 0) + delta
+            if n <= 0:
+                self._refs.pop(key, None)
+                for old in self._draining.pop(key, []):
+                    self._close_one(key, old)
+            else:
+                self._refs[key] = n
 
     def close_idle(self, idle_seconds: float = 600.0) -> int:
         """[T11] 关闭空闲超时的 backend（释放 CC 子进程）。返回关闭数。"""
@@ -183,10 +265,16 @@ class BackendRegistry:
         with self._lock:
             for key in list(self._backends.keys()):
                 if now - self._last_used.get(key, now) > idle_seconds:
+                    # [USER-PATCH: cc-reliability-a2-20260822] 仍被引用（任务在跑/
+                    # 在等锁）→ 不关（配置变化不能关闭仍被引用的 backend）。
+                    if self._refs.get(key, 0) > 0:
+                        continue
                     backend = self._backends.pop(key)
                     self._locks.pop(key, None)
                     self._last_used.pop(key, None)
                     self._fingerprints.pop(key, None)
+                    self._draining.pop(key, None)
+                    self._refs.pop(key, None)
                     try:
                         close = getattr(backend, "close", None)
                         if callable(close):
@@ -197,7 +285,7 @@ class BackendRegistry:
         return closed
 
     def close(self) -> None:
-        """关闭所有已创建的 backend。"""
+        """关闭所有已创建的 backend（含 draining 中的旧 backend）。"""
         with self._lock:
             for key, backend in list(self._backends.items()):
                 try:
@@ -206,7 +294,13 @@ class BackendRegistry:
                         close()
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("BackendRegistry: close %s error: %s", key, exc)
+            # [USER-PATCH: cc-reliability-a2-20260822] 关闭 draining 中的旧 backend
+            for key, old_list in self._draining.items():
+                for old in old_list:
+                    self._close_one(key, old)
             self._backends.clear()
             self._locks.clear()
             self._last_used.clear()
             self._fingerprints.clear()
+            self._draining.clear()
+            self._refs.clear()

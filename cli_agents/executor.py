@@ -170,16 +170,12 @@ class Executor:
             if session_to_pass is None and conversation_id and self._looks_like_session_id(conversation_id):
                 session_to_pass = conversation_id
 
-        # [P0-2] backend Popen 后经 on_pid 即刻补 pid（running 已由 reserve 标记）；
-        # spawn 进行中崩溃留下的孤儿，reaper 启动时能按 pid 精确 kill（红线①+④）。
-        def _on_pid(pid: int) -> None:
-            self._repo.update_status(run_id, "running", pid=pid)
-
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约：guard reserve 后
         # 在 running 任务上写 attempt 元数据 + 初始租约 + 单调 fencing token（§5.1）。
         # fence 用于结束时结果写入守卫（防旧 worker 复活覆盖）。fence_holder[0]
         # 随续租递增（heartbeat 与结尾共享最新值）。
         fence_holder: list[int] | None = None
+        owner: str | None = None
         heartbeat = None
         if self._lease is not None:
             owner = self._owner_instance_id or "unknown-owner"
@@ -199,6 +195,23 @@ class Executor:
                 heartbeat.start()
             except Exception as exc:  # noqa: BLE001 — 租约失败不阻断执行
                 logger.warning("start_attempt 失败 run_id=%s: %s", run_id, exc)
+
+        # [P0-2] backend Popen 后经 on_pid 即刻补 pid + 进程 starttime（running 已
+        # 由 reserve 标记）；spawn 进行中崩溃留下的孤儿，reaper 启动时能按 pid 精确
+        # kill（红线①+④）。
+        # [USER-PATCH: cc-reliability-a2-20260822] PID 复用防护 + fence 守卫：
+        # - 记录 /proc/<pid>/stat starttime，reconciler 用 (pid,starttime) 校验身份；
+        # - expected_status='running' + owner + fence 守卫——旧 worker 复活迟到的
+        #   on_pid 不得把已终态行翻回 running（也不得覆盖新 attempt 的 pid）。
+        def _on_pid(pid: int) -> None:
+            starttime = process_guard.read_pid_starttime(pid)
+            fence = fence_holder[0] if fence_holder is not None else None
+            self._repo.update_status(
+                run_id, "running", pid=pid, pid_starttime=starttime,
+                # 无 lease 路径无 fence → 不守卫（向后兼容旧测试/旧部署）
+                expected_status="running" if fence is not None else None,
+                expected_fence=fence, expected_owner=owner,
+            )
 
         # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3 观测挂件（B1/B2）：
         # spawn 开始即初始化观测列；backend 消息流经 on_event 刷新 phase/
@@ -253,7 +266,13 @@ class Executor:
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 fencing：带 expected_fence
         # 写结果——若租约已被接管（fence 不匹配），写入被拒（旧 worker 复活不覆盖
         # 新 attempt 正文，AC-F7-4 幂等产出）。用 fence_holder[0]（续租后的最新值）。
+        # [USER-PATCH: cc-reliability-a2-20260822] A2-1：结果/状态写入必须
+        # status='running' + owner + fence 全匹配——旧 worker 复活写自己已终态的
+        # rid1 被拒（不把 interrupted_by_restart 翻回 done）。
         fence_arg = fence_holder[0] if fence_holder is not None else None
+        # 只有 lease 路径（fence_arg 非 None）才有"旧 worker 复活写自己 rid1"的
+        # 跨 attempt 竞争；无 lease 路径保持旧语义（expected_status=None 不守卫）。
+        expected_status = "running" if fence_arg is not None else None
         result_ok = self._repo.update_result(
             run_id,
             exit_code=out.exit_code,
@@ -266,9 +285,13 @@ class Executor:
             outcome=outcome_fields["outcome"],
             outcome_reason=outcome_fields["reason"],
             expected_fence=fence_arg,
+            expected_status=expected_status,
+            expected_owner=owner,
         )
         status_ok = self._repo.update_status(run_id, status, error=out.error,
-                                             expected_fence=fence_arg)
+                                             expected_fence=fence_arg,
+                                             expected_status=expected_status,
+                                             expected_owner=owner)
         if (fence_arg is not None) and (not result_ok or not status_ok):
             # 幂等产出防御：fence 不匹配说明本 attempt 已被接管/终态由他方写入，
             # 只追加事件，不覆盖正文。
