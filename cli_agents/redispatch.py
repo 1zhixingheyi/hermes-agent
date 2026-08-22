@@ -27,6 +27,7 @@ Hermes 澄清。
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -45,6 +46,21 @@ SOURCE_CRON = "cron"
 SOURCE_PROBE = "probe"
 
 DEFAULT_INFLIGHT_TTL_S = 600.0  # in-flight 认领陈旧阈值（见模块 docstring）
+
+
+class _LockEntry:
+    """[USER-PATCH: cc-reliability-final-20260822] 带引用计数的 per-key 锁。
+
+    引用计数：等待者（已取到 entry、尚未 acquire 完成）也算持有一份引用，
+    保证"锁被移除"只发生在没有任何线程持有或等待它时——否则线程 A 释放后移除、
+    线程 B 仍阻塞在旧锁上、线程 C 新建一把锁 → B/C 同时进临界区。
+    """
+
+    __slots__ = ("lock", "refs")
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self.lock = lock
+        self.refs = 0
 
 
 class RedispatchGate:
@@ -67,19 +83,32 @@ class RedispatchGate:
         self._dispatch_fn = dispatch_fn
         self._notify_fn = notify_fn
         self._inflight_ttl_s = inflight_ttl_s
-        # per-logical-task 锁：串行化"检查+认领"，防两条路径同时通过检查（R-F7-3）
-        self._locks: dict[str, threading.Lock] = {}
+        # per-logical-task 锁：串行化"检查+认领"，防两条路径同时通过检查（R-F7-3）。
+        # [USER-PATCH: cc-reliability-final-20260822] 值从裸 Lock 改为 _LockEntry
+        # （带引用计数），请求完成后安全回收——不再只增不减。
+        self._locks: dict[str, _LockEntry] = {}
         self._locks_guard = threading.Lock()
         # in-flight 认领：logical -> monotonic 认领时刻（R-F7-3 竞态窗口护栏）
         self._inflight: dict[str, float] = {}
 
-    def _lock_for(self, key: str) -> threading.Lock:
+    @contextlib.contextmanager
+    def _lock_for(self, key: str):
+        """取（或创建）per-key 锁并加锁；临界区结束后回收（引用计数归零才移除）。"""
         with self._locks_guard:
-            lock = self._locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._locks[key] = lock
-            return lock
+            entry = self._locks.get(key)
+            if entry is None:
+                entry = _LockEntry(threading.Lock())
+                self._locks[key] = entry
+            entry.refs += 1
+        entry.lock.acquire()
+        try:
+            yield
+        finally:
+            entry.lock.release()
+            with self._locks_guard:
+                entry.refs -= 1
+                if entry.refs == 0 and self._locks.get(key) is entry:
+                    del self._locks[key]
 
     def _active(self, logical_task_id: str) -> TaskRecord | None:
         """DB 原子查询：该逻辑任务最新 attempt 是否活跃（queued/running）。"""
