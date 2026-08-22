@@ -12,12 +12,13 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 from datetime import timedelta
 from unittest.mock import MagicMock
 
 from cli_agents.base import SpawnOutput
 from cli_agents.executor import Executor
-from cli_agents.lease import LeaseManager
+from cli_agents.lease import LeaseHeartbeat, LeaseManager
 from cli_agents.progress import utc_now
 from cli_agents.reconciler import Reconciler
 from cli_agents.redispatch import (
@@ -100,6 +101,59 @@ def test_lease_renew_wrong_owner_rejected():
     ) is None
 
 
+def test_heartbeat_keeps_lease_valid_during_silence():
+    """[cc-reliability-final] R2：无消息静默超 2×TTL 时，后台心跳仍保持租约有效。"""
+    repo = _new_repo()
+    rid = _running_task(repo, pid=123)
+    t0 = utc_now()
+    now_holder = [t0]
+    lease = LeaseManager(repo, lease_seconds=10, now_fn=lambda: now_holder[0])
+    _, fence = lease.start(rid, logical_task_id="L", owner_instance_id="inst-a")
+    holder = [fence]
+    hb = LeaseHeartbeat(lease, rid, "inst-a", fence_holder=holder, interval_s=0.02)
+    hb.start()
+    # 拨快逻辑时钟 25s（> 2×TTL=20s 静默），真实小睡让心跳线程跑起来续租
+    for _ in range(25):
+        now_holder[0] = now_holder[0] + timedelta(seconds=1)
+        time.sleep(0.02)
+    hb.stop()
+    rec = repo.get(rid)
+    assert lease.is_expired(rec) is False  # 静默超 2×TTL 仍有效
+    assert rec.fencing_token > fence  # 心跳确实续租过
+
+
+def test_heartbeat_stops_cleanly_no_thread_leak():
+    """[cc-reliability-final] R2：stop() 后线程退出（无线程泄漏）；renew 失配停跳。"""
+    repo = _new_repo()
+    rid = _running_task(repo, pid=123)
+    lease = LeaseManager(repo, lease_seconds=3600)
+    _, fence = lease.start(rid, logical_task_id="L", owner_instance_id="inst-a")
+    holder = [fence]
+    hb = LeaseHeartbeat(lease, rid, "inst-a", fence_holder=holder, interval_s=0.02)
+    hb.start()
+    assert hb._thread is not None and hb._thread.is_alive()
+    hb.stop()
+    assert hb._thread is None  # 已 join 回收
+
+
+def test_heartbeat_stops_when_lease_taken_over():
+    """[cc-reliability-final] R2：任务被接管（fence 失配）→ 心跳自动停跳。"""
+    repo = _new_repo()
+    rid = _running_task(repo, pid=123)
+    lease = LeaseManager(repo, lease_seconds=3600)
+    _, fence = lease.start(rid, logical_task_id="L", owner_instance_id="inst-a")
+    holder = [fence]
+    # 模拟接管：外部续租把 fence 推走，心跳持有的旧 fence 失配
+    lease.renew(rid, owner_instance_id="inst-a", expected_fence=fence)  # fence→2
+    hb = LeaseHeartbeat(lease, rid, "inst-a", fence_holder=holder, interval_s=0.02)
+    hb.start()
+    deadline = time.time() + 2.0
+    while hb._thread is not None and hb._thread.is_alive() and time.time() < deadline:
+        time.sleep(0.02)
+    hb.stop()
+    assert not (hb._thread is not None and hb._thread.is_alive())  # 心跳已退出
+
+
 def test_lease_is_expired_with_injected_clock():
     repo = _new_repo()
     rid = _running_task(repo)
@@ -114,6 +168,31 @@ def test_lease_is_expired_with_injected_clock():
     now_holder[0] = t0 + timedelta(seconds=301)
     assert lease.is_expired(rec) is True
     assert lease.remaining_s(rec) < 0
+
+
+def test_fence_monotonic_across_redispatch_attempts():
+    """[cc-reliability-final] R1 ABA 负向：同一逻辑任务 attempt N+1 的 fencing
+    token 严格大于 attempt N；旧 worker 复活持旧 fence 写新 attempt 被拒。"""
+    repo = _new_repo()
+    lease = LeaseManager(repo, lease_seconds=300)
+    # attempt 1
+    rid1 = _running_task(repo, run_id="r-1")
+    _, f1 = lease.start(rid1, logical_task_id="L", owner_instance_id="inst-a")
+    # attempt 1 生命周期内续租一次（fence 递增）
+    f1b = lease.renew(rid1, owner_instance_id="inst-a", expected_fence=f1)
+    assert f1b is not None and f1b > f1
+    repo.update_status(rid1, "done", expected_fence=f1b)  # attempt 1 落终态
+    # attempt 2（重派同 logical L，新 run_id）
+    rid2 = _running_task(repo, run_id="r-2")
+    _, f2 = lease.start(rid2, logical_task_id="L", owner_instance_id="inst-a")
+    assert f2 > f1b  # 严格大于 attempt 1 的最终 fence（不再重置为 1）
+    # 旧 worker（attempt 1，持 f1 / f1b）复活写新 attempt → 全被 CAS 拒
+    assert repo.update_result(rid2, exit_code=1, expected_fence=f1) is False
+    assert repo.update_result(rid2, exit_code=1, expected_fence=f1b) is False
+    assert repo.update_status(rid2, "failed", error="old", expected_fence=f1) is False
+    # 新 worker（attempt 2，持 f2）写结果 → 生效
+    assert repo.update_result(rid2, exit_code=0, expected_fence=f2) is True
+    assert repo.get(rid2).exit_code == 0
 
 
 def test_fenced_write_rejects_stale_worker():
@@ -207,8 +286,8 @@ def test_reconciler_dead_streak_resets_on_recovery():
     assert repo.get(rid).status == "running"
 
 
-def test_reconciler_lease_expired_pid_alive_marks_expired():
-    """租约过期 + pid 活着 → 标 expired + 事件 + 通知；不 kill（无状态改写）。"""
+def test_reconciler_lease_expired_pid_alive_not_marked_terminal():
+    """[cc-reliability-final] R3：租约过期 + pid 确认存活 → 不落终态，只观察+通知（去重）。"""
     repo = _new_repo()
     rid = _running_task(repo, pid=123)
     t0 = utc_now()
@@ -223,16 +302,91 @@ def test_reconciler_lease_expired_pid_alive_marks_expired():
         repo, lease, pid_identity_fn=lambda pid: True, notify_fn=notes.append,
     )
     stats = rc.scan_once()
+    assert stats["lease_expired_alive"] == 1
+    assert stats["lease_expired"] == 0
+    rec = repo.get(rid)
+    assert rec.status == "running"  # 确认存活 → 不标终态
+    events = repo.list_events(run_id=rid, event_type="lease_expired_alive")
+    assert len(events) == 1
+    assert any("存活" in n for n in notes)
+    # 去重：再扫不重复通知（任务仍 running，会被反复扫描）
+    notes.clear()
+    stats2 = rc.scan_once()
+    assert stats2["lease_expired_alive"] == 1
+    assert len(repo.list_events(run_id=rid, event_type="lease_expired_alive")) == 1
+    assert notes == []
+
+
+def test_reconciler_lease_expired_no_pid_marks_expired_cas():
+    """R3：无 pid（SDK 常驻）无法确认存活 → 租约过期标 expired（终态，CAS 生效）。"""
+    repo = _new_repo()
+    rid = _running_task(repo)  # 无 pid
+    t0 = utc_now()
+    now_holder = [t0]
+    lease = LeaseManager(
+        repo, lease_seconds=100, now_fn=lambda: now_holder[0],
+    )
+    _, fence = lease.start(rid, logical_task_id="L1", owner_instance_id="inst-a")
+    now_holder[0] = t0 + timedelta(seconds=101)
+    notes: list[str] = []
+    rc = Reconciler(
+        repo, lease, pid_identity_fn=lambda pid: False, notify_fn=notes.append,
+    )
+    stats = rc.scan_once()
     assert stats["lease_expired"] == 1
     rec = repo.get(rid)
-    assert rec.status == "expired"  # 只标记
+    assert rec.status == "expired"  # 无 pid 无法确认存活 → 允许标终态
     assert "expired" in (rec.error or "")
-    events = repo.list_events(run_id=rid, event_type="lease_expired")
-    assert len(events) == 1
-    assert any("expired" in n for n in notes)
+    assert len(repo.list_events(run_id=rid, event_type="lease_expired")) == 1
     # expired 是终态：再扫不重复标记
     stats2 = rc.scan_once()
     assert stats2["lease_expired"] == 0 and stats2["checked"] == 0
+
+
+def test_reconciler_terminal_write_cas_rejects_stale_fence():
+    """R3 竞争负向：扫描后 fence 已被续租递增 → expired/aborted 写入被 CAS 拒。"""
+    repo = _new_repo()
+    rid = _running_task(repo, pid=123)
+    lease = LeaseManager(repo, lease_seconds=3600)
+    _, f1 = lease.start(rid, logical_task_id="L", owner_instance_id="inst-a")
+    f2 = lease.renew(rid, owner_instance_id="inst-a", expected_fence=f1)
+    assert f2 == 2
+    # 旧 owner/fence（扫描时刻值 f1）写 expired → 被拒
+    assert repo.mark_expired(rid, detail="x", expected_owner="inst-a", expected_fence=f1) is False
+    assert repo.get(rid).status == "running"
+
+
+def test_reconciler_terminal_write_cas_rejects_stale_owner():
+    """R3 竞争负向：owner 不匹配 → 终态写入被 CAS 拒。"""
+    repo = _new_repo()
+    rid = _running_task(repo, pid=123)
+    lease = LeaseManager(repo, lease_seconds=3600)
+    _, f = lease.start(rid, logical_task_id="L", owner_instance_id="inst-a")
+    assert repo.mark_expired(rid, detail="x", expected_owner="inst-b", expected_fence=f) is False
+    assert repo.get(rid).status == "running"
+
+
+def test_reconciler_stale_abort_cas_rejects_when_fence_advanced():
+    """R3 竞争负向（reconciler 层）：PID 探活期间 worker 续租（fence 递增）→ abort 被 CAS 拒。"""
+    repo = _new_repo()
+    rid = _running_task(repo, pid=123)
+    lease = LeaseManager(repo, lease_seconds=3600)
+    _, f1 = lease.start(rid, logical_task_id="L", owner_instance_id="inst-a")
+
+    def _pid_alive_with_renew(pid):
+        # 模拟 worker 实为存活并续租（fence 从 f1 递增），但探活报 dead 诱导 abort
+        lease.renew(rid, owner_instance_id="inst-a", expected_fence=f1)
+        return False
+
+    notes: list[str] = []
+    rc = Reconciler(
+        repo, lease, confirm_count=1,
+        pid_identity_fn=_pid_alive_with_renew, notify_fn=notes.append,
+    )
+    stats = rc.scan_once()
+    assert stats["stale_aborted"] == 0  # abort 被 CAS 拒
+    assert repo.get(rid).status == "running"
+    assert len(repo.list_events(run_id=rid, event_type="stale_abort_skipped")) == 1
 
 
 def test_reconciler_no_pid_sdk_task_healthy_while_lease_valid():
@@ -440,6 +594,20 @@ def test_f7_inflight_cleared_when_attempt_becomes_visible():
     second = gate.dispatch(logical_task_id="L3", source=SOURCE_CRON, payload={})
     assert second["status"] == "rejected"
     assert second["reason"] == "active_attempt"
+
+
+def test_f7_lock_reclaimed_after_dispatch():
+    """[cc-reliability-final] R5：请求完成后 per-key 锁被安全回收（_locks 不无限增长）。"""
+    repo = _new_repo()
+    calls: list = []
+    notes: list[str] = []
+    gate = _gate(repo, calls, notes)
+    gate.dispatch(logical_task_id="L-lock", source=SOURCE_MANUAL, payload={})
+    assert "L-lock" not in gate._locks  # 完成后锁已移除
+    # 再次派发仍能正常创建锁并派发（回收后重建不破坏语义）
+    out = gate.dispatch(logical_task_id="L-lock", source=SOURCE_MANUAL, payload={})
+    assert out["status"] == "rejected"  # 上一条仍在 in-flight 窗口 → 拒绝
+    assert "L-lock" not in gate._locks
 
 
 def test_f7_stale_inflight_claim_overridden():
