@@ -176,10 +176,11 @@ class Executor:
             self._repo.update_status(run_id, "running", pid=pid)
 
         # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4 租约：guard reserve 后
-        # 在 running 任务上写 attempt 元数据 + 初始租约 + fence=1（§5.1）。
+        # 在 running 任务上写 attempt 元数据 + 初始租约 + 单调 fencing token（§5.1）。
         # fence 用于结束时结果写入守卫（防旧 worker 复活覆盖）。fence_holder[0]
-        # 随续租递增（闭包与结尾共享最新值）。
+        # 随续租递增（heartbeat 与结尾共享最新值）。
         fence_holder: list[int] | None = None
+        heartbeat = None
         if self._lease is not None:
             owner = self._owner_instance_id or "unknown-owner"
             logical = logical_task_id or run_id
@@ -188,6 +189,14 @@ class Executor:
                     run_id, logical_task_id=logical, owner_instance_id=owner,
                 )
                 fence_holder = [fence]
+                # [USER-PATCH: cc-reliability-final-20260822] R2：后台租约心跳——
+                # 基于真实 worker 生命周期续租，独立于模型消息流。subprocess 后端
+                # 长静默阶段（无消息事件）也不再因租约过期被 reconciler 误标。
+                from cli_agents.lease import LeaseHeartbeat
+                heartbeat = LeaseHeartbeat(
+                    self._lease, run_id, owner, fence_holder=fence_holder,
+                )
+                heartbeat.start()
             except Exception as exc:  # noqa: BLE001 — 租约失败不阻断执行
                 logger.warning("start_attempt 失败 run_id=%s: %s", run_id, exc)
 
@@ -198,48 +207,32 @@ class Executor:
         from cli_agents.progress import ProgressTracker
         tracker = ProgressTracker(self._repo, run_id)
         tracker.on_start()
-        # [USER-PATCH: cc-reliability-v2-20260821] 批次3 §4：消息流同时续租——
-        # 有事件=活着=自动续租（SDK 常驻后端长任务不会因租约过期被 reconciler
-        # 误标 expired）。fence_holder[0] 跟踪最新 fence（renew 成功后更新），
-        # 避免闭包持旧值二次续租失配。
-        if fence_holder is not None:
-            _orig_on_event = tracker.on_event
 
-            def _on_event_wrapper(evt: dict) -> None:
-                _orig_on_event(evt)
-                try:
-                    if self._lease is not None and self._owner_instance_id:
-                        new_fence = self._lease.renew(
-                            run_id, owner_instance_id=self._owner_instance_id,
-                            expected_fence=fence_holder[0],
-                        )
-                        if new_fence is not None:
-                            fence_holder[0] = new_fence
-                except Exception:  # noqa: BLE001 — 续租失败不打断消息流
-                    pass
-
-            tracker.on_event = _on_event_wrapper  # type: ignore[method-assign]
-
-        # spawn（backend 内部 Popen + timeout + kill_process_tree）
+        # spawn（backend 内部 Popen + timeout + kill_process_tree）。心跳线程在
+        # finally 里必停（含 spawn 抛异常的路径），保证无线程泄漏。
         effective_timeout = (
             timeout
             if timeout is not None
             else (self._default_timeout if use_default_timeout else None)
         )
         t0 = time.monotonic()
-        out = self._backend.spawn(
-            task,
-            run_id=run_id,
-            workdir=workdir,
-            allowed_tools=allowed_tools,
-            max_turns=max_turns if max_turns is not None else 200,  # [USER-PATCH: cc-no-timeout-20260708] 20→200，对齐"预算已移除"决策
-            max_budget_usd=max_budget_usd if max_budget_usd is not None else 1.0,
-            timeout=effective_timeout,
-            session_id=session_to_pass,
-            force_new=(conversation_id == "__new__"),  # [N009: force-new-fix-20260705] __new__ 强制 backend 重建 client
-            on_pid=_on_pid,
-            on_event=tracker.on_event,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
-        )
+        try:
+            out = self._backend.spawn(
+                task,
+                run_id=run_id,
+                workdir=workdir,
+                allowed_tools=allowed_tools,
+                max_turns=max_turns if max_turns is not None else 200,  # [USER-PATCH: cc-no-timeout-20260708] 20→200，对齐"预算已移除"决策
+                max_budget_usd=max_budget_usd if max_budget_usd is not None else 1.0,
+                timeout=effective_timeout,
+                session_id=session_to_pass,
+                force_new=(conversation_id == "__new__"),  # [N009: force-new-fix-20260705] __new__ 强制 backend 重建 client
+                on_pid=_on_pid,
+                on_event=tracker.on_event,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
+            )
+        finally:
+            if heartbeat is not None:
+                heartbeat.stop()
         duration_ms = int((time.monotonic() - t0) * 1000)
 
         # 映射 SpawnOutput → repo status + result

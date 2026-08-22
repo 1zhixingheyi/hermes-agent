@@ -17,6 +17,7 @@ fencing token 防旧 worker 复活覆盖。
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from datetime import timedelta
 from typing import Callable
@@ -87,3 +88,69 @@ class LeaseManager:
             return float("inf")
         base = now or self._now_fn()
         return (exp - base).total_seconds()
+
+
+class LeaseHeartbeat:
+    """[USER-PATCH: cc-reliability-final-20260822] R2：后台租约心跳。
+
+    基于真实 worker 生命周期定期续租，独立于模型消息流——subprocess 后端长静默
+    阶段（无任何消息事件）也能保持租约有效，不再被 reconciler 误判 expired。
+
+    - fence 跟踪用共享 holder（list[int]）+ 锁：心跳与 executor 收尾共享最新 fence。
+    - renew 返回 None（owner/fence 失配 = 任务被接管/终态）→ 心跳自动停跳，
+      线程退出，无线程泄漏。
+    - stop() 幂等；线程 daemon（进程退出不阻塞）。
+    """
+
+    def __init__(
+        self, lease: "LeaseManager", run_id: str, owner_instance_id: str, *,
+        fence_holder: list[int], interval_s: float | None = None,
+    ) -> None:
+        self._lease = lease
+        self._run_id = run_id
+        self._owner = owner_instance_id
+        self._fence_holder = fence_holder
+        self._fence_lock = threading.Lock()
+        # 默认每 lease_seconds/3 续一次（留足余量，覆盖线程调度抖动）
+        self._interval_s = interval_s if interval_s is not None else max(
+            1.0, lease._lease_seconds / 3.0,
+        )
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._loop, daemon=True, name="cc-lease-heartbeat",
+        )
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval_s):
+            try:
+                with self._fence_lock:
+                    fence = self._fence_holder[0]
+                new_fence = self._lease.renew(
+                    self._run_id, owner_instance_id=self._owner,
+                    expected_fence=fence,
+                )
+                if new_fence is None:
+                    # 租约被接管（fence/owner 失配）：本 worker 已非当前 attempt，
+                    # 停跳避免继续空转烧 CPU。
+                    logger.warning(
+                        "LeaseHeartbeat renew 失配 run_id=%s（已接管/终态），停跳",
+                        self._run_id,
+                    )
+                    return
+                with self._fence_lock:
+                    self._fence_holder[0] = new_fence
+            except Exception as exc:  # noqa: BLE001 — 单次续租失败不杀心跳循环
+                logger.warning("LeaseHeartbeat renew error run_id=%s: %s",
+                               self._run_id, exc)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
