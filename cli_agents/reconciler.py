@@ -48,6 +48,9 @@ class Reconciler:
         )
         # 连续 dead 观察计数（run_id -> 连续次数）；扫描后清已恢复/已终态
         self._dead_streak: dict[str, int] = {}
+        # [USER-PATCH: cc-reliability-final-20260822] R3：确认存活但租约过期的任务
+        # 只告警一次（去重），不落终态——防每轮扫描重复通知。
+        self._lease_expired_alive_notified: set[str] = set()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -55,11 +58,12 @@ class Reconciler:
 
     def scan_once(self) -> dict:
         """对每个 running 任务做一次对账。返回统计
-        {checked, stale_aborted, lease_expired, still_healthy, dead_suspects}。
+        {checked, stale_aborted, lease_expired, lease_expired_alive,
+         still_healthy, dead_suspects}。
         """
         now = self._lease._now_fn()
         stats = {"checked": 0, "stale_aborted": 0, "lease_expired": 0,
-                 "still_healthy": 0, "dead_suspects": 0}
+                 "lease_expired_alive": 0, "still_healthy": 0, "dead_suspects": 0}
         for rec in self._repo.list_running():
             stats["checked"] += 1
             outcome = self._judge(rec, now)
@@ -69,6 +73,8 @@ class Reconciler:
         active = {r.run_id for r in self._repo.list_running()}
         for rid in [k for k in self._dead_streak if k not in active]:
             self._dead_streak.pop(rid, None)
+        for rid in [k for k in self._lease_expired_alive_notified if k not in active]:
+            self._lease_expired_alive_notified.discard(rid)
         return stats
 
     def _judge(self, rec, now) -> str | None:
@@ -78,7 +84,7 @@ class Reconciler:
         if pid:
             alive = self._pid_alive(pid)
         else:
-            # 无 pid（SDK 常驻 client 无子进程 pid）：只看租约。
+            # 无 pid（SDK 常驻 client 无子进程 pid）：无法确认死亡。
             alive = True
 
         if not alive:
@@ -91,12 +97,25 @@ class Reconciler:
                     "pid": pid, "streak": streak, "confirm_required": self._confirm_count,
                 })
                 return stats_key
-            # 连续 N 次确认 dead → 落终态 aborted（stale worker）
+            # 连续 N 次确认 dead → 强 CAS 落终态 aborted（stale worker）。
+            # [USER-PATCH: cc-reliability-final-20260822] R3：携带扫描时刻的
+            # status+owner+fence；若期间 fence 被续租递增（worker 实为存活）或
+            # 行被接管，写入失败——不做错误终态化。
             self._dead_streak.pop(rec.run_id, None)
-            self._repo.update_status(
+            ok = self._repo._transition_terminal_cas(
                 rec.run_id, "aborted",
                 error=f"stale worker: pid={pid} 连续 {streak} 次确认身份失效",
+                expected_status="running",
+                expected_owner=rec.owner_instance_id,
+                expected_fence=rec.fencing_token,
             )
+            if not ok:
+                self._repo.add_event(rec.run_id, "stale_abort_skipped", {
+                    "pid": pid, "streak": streak,
+                    "expected_owner": rec.owner_instance_id,
+                    "expected_fence": rec.fencing_token,
+                })
+                return "still_healthy"
             self._repo.add_event(rec.run_id, "stale_aborted", {
                 "pid": pid, "streak": streak,
             })
@@ -107,9 +126,32 @@ class Reconciler:
             )
             return "stale_aborted"
 
-        # pid 活着（或常驻无 pid）：租约过期 → 标 expired，不 kill、不改写他人任务
+        # pid 活着（或常驻无 pid）：租约过期
         if lease_expired:
-            self._repo.mark_expired(rec.run_id, detail=f"lease expired (owner={rec.owner_instance_id})")
+            if pid:
+                # [USER-PATCH: cc-reliability-final-20260822] R3：确认存活的
+                # worker 不得标终态——只观察 + 通知（去重），不写 status。
+                if rec.run_id in self._lease_expired_alive_notified:
+                    return "lease_expired_alive"
+                self._lease_expired_alive_notified.add(rec.run_id)
+                self._repo.add_event(rec.run_id, "lease_expired_alive", {
+                    "owner_instance_id": rec.owner_instance_id,
+                    "lease_expires_at": rec.lease_expires_at,
+                    "pid": pid,
+                })
+                self._notify(
+                    f"[CC 可靠性] 租约过期但 worker 进程仍存活（未标终态）\n"
+                    f"run_id: {rec.run_id}\npid: {pid} 进程存活但租约已过期\n"
+                    f"确认存活不落终态，仅告警——请核查心跳是否失效。"
+                )
+                return "lease_expired_alive"
+            # 无 pid（SDK 常驻）：无法确认存活 → 强 CAS 标 expired，不 kill、不改写他人任务
+            ok = self._repo.mark_expired(
+                rec.run_id, detail=f"lease expired (owner={rec.owner_instance_id})",
+                expected_owner=rec.owner_instance_id, expected_fence=rec.fencing_token,
+            )
+            if not ok:
+                return "still_healthy"
             self._repo.add_event(rec.run_id, "lease_expired", {
                 "owner_instance_id": rec.owner_instance_id,
                 "lease_expires_at": rec.lease_expires_at,
@@ -117,7 +159,7 @@ class Reconciler:
             })
             self._notify(
                 f"[CC 可靠性] 租约过期（expired，观测不杀）\n"
-                f"run_id: {rec.run_id}\npid: {pid} 进程仍活着但租约已过期\n"
+                f"run_id: {rec.run_id}\nSDK 常驻任务租约已过期且无法确认存活\n"
                 f"已标记 expired，未 kill。如需回收请人工处理。"
             )
             return "lease_expired"
@@ -141,9 +183,13 @@ class Reconciler:
         for rec in self._repo.list_running():
             if exclude_owner and rec.owner_instance_id == exclude_owner:
                 continue
-            self._repo.mark_interrupted_by_restart(
+            # [USER-PATCH: cc-reliability-final-20260822] R3：带 owner/fence CAS。
+            ok = self._repo.mark_interrupted_by_restart(
                 rec.run_id, detail=f"gateway restart (owner={rec.owner_instance_id})",
+                expected_owner=rec.owner_instance_id, expected_fence=rec.fencing_token,
             )
+            if not ok:
+                continue
             self._repo.add_event(rec.run_id, "interrupted_by_restart", {
                 "owner_instance_id": rec.owner_instance_id,
                 "started_at": rec.started_at,

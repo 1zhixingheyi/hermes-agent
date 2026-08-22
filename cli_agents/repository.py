@@ -648,24 +648,57 @@ class TaskRepository:
             })
         return active
 
-    def mark_expired(self, run_id: str, *, detail: str) -> None:
-        """§4 reconciler: 租约过期且 worker 进程仍活着 → 标 expired（终态）。
-        只标记+通知，不 kill、不改写他人任务。"""
-        with self._conn() as c:
-            c.execute(
-                "UPDATE tasks SET status='expired', error=?, finished_at=? "
-                "WHERE run_id=? AND status='running'",
-                (detail, _now_iso(), run_id),
-            )
+    def _transition_terminal_cas(
+        self, run_id: str, status: str, *,
+        error: str | None = None,
+        expected_status: str = "running",
+        expected_owner: str | None = None,
+        expected_fence: int | None = None,
+    ) -> bool:
+        """[USER-PATCH: cc-reliability-final-20260822] reconciler 专用强 CAS 终态转移。
 
-    def mark_interrupted_by_restart(self, run_id: str, *, detail: str) -> None:
-        """§4 重启对账: 不假装无损续跑——running 任务标 interrupted_by_restart 并通知。"""
+        仅当 status/owner/fence 全部匹配扫描时刻的值时才落终态；任一不匹配
+        （任务被接管 / 被并发终态化 / fence 已被续租递增）则写入失败返回 False，
+        调用方据此跳过终态化。expected_owner/expected_fence 为 None 时跳过对应
+        守卫（向后兼容旧库无 owner/fence 的行）。"""
+        sets = ["status=?", "error=?", "finished_at=?"]
+        args: list[Any] = [status, error or "", _now_iso(), run_id, expected_status]
+        where = "run_id=? AND status=?"
+        if expected_owner is not None:
+            where += " AND owner_instance_id=?"
+            args.append(expected_owner)
+        if expected_fence is not None:
+            where += " AND fencing_token=?"
+            args.append(expected_fence)
         with self._conn() as c:
-            c.execute(
-                "UPDATE tasks SET status='interrupted_by_restart', error=?, finished_at=? "
-                "WHERE run_id=? AND status='running'",
-                (detail, _now_iso(), run_id),
+            cur = c.execute(
+                f"UPDATE tasks SET {', '.join(sets)} WHERE {where}", args,
             )
+            return cur.rowcount > 0
+
+    def mark_expired(
+        self, run_id: str, *, detail: str,
+        expected_owner: str | None = None,
+        expected_fence: int | None = None,
+    ) -> bool:
+        """§4 reconciler: 租约过期且 worker 进程仍活着 → 标 expired（终态）。
+        只标记+通知，不 kill、不改写他人任务。带 owner/fence CAS。"""
+        return self._transition_terminal_cas(
+            run_id, "expired", error=detail, expected_status="running",
+            expected_owner=expected_owner, expected_fence=expected_fence,
+        )
+
+    def mark_interrupted_by_restart(
+        self, run_id: str, *, detail: str,
+        expected_owner: str | None = None,
+        expected_fence: int | None = None,
+    ) -> bool:
+        """§4 重启对账: 不假装无损续跑——running 任务标 interrupted_by_restart 并通知。
+        带 owner/fence CAS。"""
+        return self._transition_terminal_cas(
+            run_id, "interrupted_by_restart", error=detail, expected_status="running",
+            expected_owner=expected_owner, expected_fence=expected_fence,
+        )
 
     # ── 事件表（C5/R-2-6：probe_ok/probe_fail/redispatched/abandoned 等）──
 
