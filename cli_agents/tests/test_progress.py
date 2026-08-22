@@ -37,6 +37,49 @@ def _insert_running(repo, run_id="cc-x-1", **cols):
     return repo.get(run_id)
 
 
+# ── parse_ts：显式 offset / Z / naive UTC 统一转 UTC ─────────
+
+def test_parse_ts_z_suffix_is_utc():
+    from datetime import timezone
+    dt = parse_ts("2026-08-22T10:00:00Z")
+    assert dt is not None
+    assert dt.tzinfo is not None
+    assert dt.hour == 10 and dt.tzinfo.utcoffset(dt).total_seconds() == 0
+
+
+def test_parse_ts_naive_is_treated_as_utc():
+    from datetime import timezone
+    dt = parse_ts("2026-08-22 10:00:00")
+    assert dt is not None
+    assert dt.hour == 10
+    assert dt.tzinfo is not None
+    assert dt.tzinfo.utcoffset(dt).total_seconds() == 0
+
+
+def test_parse_ts_explicit_offset_converts_to_utc():
+    """+08:00 的 10:00 必须换算为 02:00 UTC（不能贴 UTC 标签保留墙钟）。"""
+    from datetime import timezone
+    dt = parse_ts("2026-08-22 10:00:00+08:00")
+    assert dt is not None
+    assert dt.hour == 2  # 10:00+08:00 → 02:00 UTC
+    assert dt.tzinfo is not None
+    assert dt.tzinfo.utcoffset(dt).total_seconds() == 0
+
+
+def test_parse_ts_iso_t_with_offset():
+    dt = parse_ts("2026-08-22T23:30:00-05:00")
+    assert dt is not None
+    # 23:30 -05:00 → 次日 04:30 UTC
+    assert dt.hour == 4 and dt.minute == 30
+
+
+def test_parse_ts_invalid_returns_none():
+    assert parse_ts(None) is None
+    assert parse_ts("") is None
+    assert parse_ts("   ") is None
+    assert parse_ts("not-a-time") is None
+
+
 # ── 验收2: 旧库升级幂等迁移（批次1 outcome 模式延续） ────────
 
 _OLD_SCHEMA = """
