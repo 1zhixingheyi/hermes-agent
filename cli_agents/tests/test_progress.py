@@ -252,30 +252,55 @@ def test_active_task_not_stalled(repo):
 
 
 def test_auto_cancel_branch_calls_cancel_fn(repo):
-    """B4 + [USER-PATCH: cc-backend-followup-20260830] 需求B：auto_cancel 显式
-    开启 → 两阶段恢复——首次 stall（700s 静默 > 阈值 600s）只标 stalled_
-    suspected 不调钩子；经独立宽限窗（默认 300s）后仍静默（1000s+）才调
-    cancel_fn，且 phase 落 stalled_recovering、事件 stall_recovery_triggered
-    落库。旧"一阶段立即取消"语义已废弃（误杀长工具任务，施工单禁止）。"""
+    """B4 + [USER-PATCH: cc-backend-followup-20260830] 需求B +
+    [USER-PATCH: ccsdk-a1fix-20260830] G2/G3：auto_cancel 显式开启 → 两阶段
+    恢复——首次 stall（700s 静默 > 阈值 600s）只标 stalled_suspected 不调
+    钩子；经独立宽限窗（默认 300s）后仍静默（1000s+）且**防抖通过**（连续
+    2 个扫描周期、间隔 ≥ grace/2=150s）才调 cancel_fn。事件四态：requested
+    → sent（本用例 cancel_fn 返回 None=旧协议，未抛异常视为 sent）；旧
+    stall_recovery_triggered 已移除（假成功源头）。"""
     alerts, cancels = [], []
+
+    class _Clock:
+        def __init__(self):
+            self.t = utc_now()
+
+        def __call__(self):
+            return self.t
+
+        def advance(self, s):
+            self.t += timedelta(seconds=s)
+
+    clock = _Clock()
     _insert_running(repo, run_id="cc-x-9",
                     last_event_at=fmt_ts(utc_now() - timedelta(seconds=700)))
-    m = _monitor(repo, alerts, cancels, auto_cancel=True)
+    m = _monitor(repo, alerts, cancels, auto_cancel=True, now_fn=clock)
     m.scan_once()  # 阶段一：只标记 + 告警
     assert cancels == []
     assert repo.get("cc-x-9").phase == PHASE_STALLED_SUSPECTED
 
     repo.update_progress("cc-x-9",
                          last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
-    m.scan_once()  # 静默 1000s >= 600+300 → 阶段二触发
+    m.scan_once()  # 静默 1000s >= 600+300 → G3 防抖第 1 周期（仅 arm）
+    assert cancels == []
+    assert repo.get("cc-x-9").phase == PHASE_STALLED_SUSPECTED
+    clock.advance(150)  # 防抖间隔 ≥ grace/2 = 150s
+    m.scan_once()  # 防抖通过 → 阶段二触发
     assert cancels == ["cc-x-9"]
     assert repo.get("cc-x-9").phase == PHASE_STALLED_RECOVERING
-    evts = repo.list_events(run_id="cc-x-9", event_type="stall_recovery_triggered")
+    # 四态事件：requested + sent（cancel_fn=None 返回，未抛异常 → sent）
+    evts = repo.list_events(run_id="cc-x-9", event_type="stall_recovery_requested")
     assert len(evts) == 1
+    evts = repo.list_events(run_id="cc-x-9", event_type="stall_recovery_sent")
+    assert len(evts) == 1
+    # 旧 triggered 事件（假成功）不得再产生
+    evts = repo.list_events(run_id="cc-x-9", event_type="stall_recovery_triggered")
+    assert evts == []
 
     # 每 run 至多一次：再扫描（静默更久）不重复调钩子
     repo.update_progress("cc-x-9",
                          last_event_at=fmt_ts(utc_now() - timedelta(seconds=2000)))
+    clock.advance(150)
     m.scan_once()
     assert cancels == ["cc-x-9"]
 

@@ -421,16 +421,27 @@ def _redispatch_via_gate(record, source: str) -> dict:
 #   会话、不 kill Gateway）；
 # ⑤ 不写成功/失败终态、不重派——interrupt 后由原 Executor/lease/fencing/
 #   terminal CAS 收口。
-def _stall_recover(run_id: str) -> None:
+#
+# [USER-PATCH: ccsdk-a1fix-20260830] G2：返回结果协议——每个豁免/异常分支
+# 都返回 {"status": "failed", "reason": ...}，interrupt 已发出返回
+# {"status": "sent", ...}。调用方（StallMonitor）消费结果落
+# stall_recovery_sent / stall_recovery_failed 事件——修复 Codex 复审实锤的
+# "豁免静默 return、调用方不知情 → 上层事件假成功"。
+def _stall_recover(run_id: str) -> dict:
     if _run_bindings is None:
-        return
+        return {"status": "failed", "reason": "RunBackendRegistry 未接线（恢复链不可用）"}
+    # 先 resolve 区分"无绑定"与"已尝试过"（标记仍走原子 try_mark_recovery）
+    if _run_bindings.resolve(run_id) is None:
+        return {"status": "failed",
+                "reason": "无 run→backend 绑定（前台任务/已解绑/进程重启后的旧 run）"}
     binding = _run_bindings.try_mark_recovery(run_id)
     if binding is None:
-        return
+        return {"status": "failed", "reason": "该 run 恢复已尝试过（每 run 至多一次）"}
     try:
         rec = _repo.get(run_id)
         if rec is None or rec.status != "running":
-            return
+            return {"status": "failed",
+                    "reason": f"任务已非 running（status={getattr(rec, 'status', None)}）"}
         if (
             rec.owner_instance_id != binding.owner_instance_id
             or (binding.attempt_id is not None
@@ -444,7 +455,8 @@ def _stall_recover(run_id: str) -> None:
             logger.info(
                 "stall 恢复豁免（owner/attempt 已变或 fence 异常）run_id=%s", run_id,
             )
-            return
+            return {"status": "failed",
+                    "reason": "owner/attempt 身份已变或 fence 异常（任务已被接管/重派）"}
         interrupt = getattr(binding.backend, "interrupt_current_run", None)
         if not callable(interrupt):
             # 后端不支持温和中断（如 claude_code subprocess 有自身超时兜底）
@@ -453,10 +465,17 @@ def _stall_recover(run_id: str) -> None:
                 "stall 恢复豁免（backend=%s 无 interrupt_current_run）run_id=%s",
                 binding.backend_name, run_id,
             )
-            return
-        interrupt()
+            return {"status": "failed",
+                    "reason": f"backend={binding.backend_name} 不支持 interrupt_current_run"}
+        delivered = interrupt()
+        # interrupt_current_run 返回 True=interrupt 精确送达；False=已退化
+        # _invalidate_client（优雅断开）——两者都表示"恢复动作已发出"，
+        # 阻塞流都会被唤醒收口；区别只在手段，不影响 sent 语义。
+        return {"status": "sent", "interrupt_delivered": bool(delivered)}
     except Exception as exc:  # noqa: BLE001 — 恢复动作失败不杀 monitor
         logger.warning("stall 恢复动作异常 run_id=%s: %s", run_id, exc)
+        return {"status": "failed",
+                "reason": f"恢复动作异常: {type(exc).__name__}: {exc}"}
 
 
 def _start_reliability_daemons() -> None:
