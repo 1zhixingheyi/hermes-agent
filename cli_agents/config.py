@@ -74,6 +74,11 @@ class CliAgentsConfig:
     cc_progress_stall_threshold_s: float = 600.0
     cc_progress_scan_interval_s: float = 60.0
     cc_progress_auto_cancel: bool = False
+    # [USER-PATCH: cc-backend-followup-20260830] 需求B：两阶段静默自愈的独立
+    # 宽限窗——stalled_suspected 标记后再静默 recovery_grace_s 才允许恢复动作
+    # （精确 interrupt 当前 run 绑定的 backend）。auto_cancel 默认 False：
+    # 恢复链默认关闭（生产安全默认），开启条件见 CONFIG_TEMPLATE_COMMENTS。
+    cc_progress_recovery_grace_s: float = 300.0
     # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §4.3 限流探测重派（C）：
     # R-2-2 probe_interval_s 默认 240s（3-5 分钟窗）；R-2-3 恢复后立即重派；
     # R-2-4 连续 10 次失败 ≈40 分钟 → 升级告警；R-2-5 探测 120 分钟 → 放弃。
@@ -93,10 +98,14 @@ cli_agents:
     enabled: true
     timeout_s: 30      # 独立超时预算（≤30s），失败不启动 CC 主任务（省 token）
     cache_ttl_s: 60    # 60s 内同 Provider 成功则跳过探测
-  cc_progress:         # §3 无进展观测（只标记+告警，不自动杀）
+  cc_progress:         # §3 无进展观测（只标记+告警；两阶段自愈默认关）
     stall_threshold_s: 600   # 静默超 600s → stalled_suspected + 飞书告警
     scan_interval_s: 60
-    auto_cancel: false       # 默认 OFF；P3 灰度后再评估
+    auto_cancel: false       # 默认 OFF；true 时启用两阶段恢复链（followup-20260830 需求B：
+                             #   stalled 标记 → 独立宽限窗仍无事件 → 精确 interrupt 该 run 绑定的
+                             #   backend，终态由 executor/lease/fencing 收口，不杀其他会话）
+    recovery_grace_s: 300    # 二阶段独立宽限窗（stalled 后再静默 300s 才恢复；0 仍需
+                             #   一次扫描确认，不存在"一阶段立即取消"）
   retry:               # §4.3 限流恢复健康探测与自动重派
     enabled: true
     probe_interval_s: 240        # 每 4 分钟探测一次（不占 CC 任务槽）
@@ -157,6 +166,7 @@ def _from_dict(d: dict[str, Any]) -> CliAgentsConfig:
         cc_progress_stall_threshold_s=float(cc_progress.get("stall_threshold_s", 600.0)),
         cc_progress_scan_interval_s=float(cc_progress.get("scan_interval_s", 60.0)),
         cc_progress_auto_cancel=bool(cc_progress.get("auto_cancel", False)),
+        cc_progress_recovery_grace_s=float(cc_progress.get("recovery_grace_s", 300.0)),
         retry_enabled=bool(retry.get("enabled", True)),
         retry_probe_interval_s=float(retry.get("probe_interval_s", 240.0)),
         retry_success_required=int(retry.get("success_required", 1)),

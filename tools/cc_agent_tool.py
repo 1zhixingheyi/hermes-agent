@@ -49,6 +49,10 @@ _owner_instance_id = None
 _lease = None
 _reconciler = None
 _redispatch_gate = None
+# [USER-PATCH: cc-backend-followup-20260830] 需求B：run→backend 运行期绑定表。
+# 后台任务（timeout=None）spawn 前 executor 绑定、结束后解除；StallMonitor
+# 两阶段恢复经 _stall_recover 精确 interrupt 当前 run 的 backend。
+_run_bindings = None
 
 
 def _ensure_infra() -> None:
@@ -117,6 +121,11 @@ def _ensure_infra() -> None:
         # 旧进程遗留的 running 任务由重启对账收口，见 reconcile_restart）。
         import uuid as _uuid_mod
         _owner_instance_id = f"inst-{_uuid_mod.uuid4().hex[:12]}"
+        # [USER-PATCH: cc-backend-followup-20260830] 需求B：run→backend 绑定表
+        # （与 infra 同生命周期；executor 构造时注入）。
+        global _run_bindings
+        from cli_agents.run_binding import RunBackendRegistry
+        _run_bindings = RunBackendRegistry()
         from cli_agents.lease import LeaseManager
         _lease = LeaseManager(_repo)
         from cli_agents.reconciler import Reconciler
@@ -190,6 +199,9 @@ def _get_executor(
             owner_instance_id=_owner_instance_id,
             lease=_lease,
             reconciler=_reconciler,
+            # [USER-PATCH: cc-backend-followup-20260830] 需求B：run→backend
+            # 绑定（后台任务精确恢复的定位依据）。
+            run_bindings=_run_bindings,
         )
         logger.info(
             "cc_agent_tool: executor ready backend=%s workdir=%s conversation_scope=%s",
@@ -398,6 +410,55 @@ def _redispatch_via_gate(record, source: str) -> dict:
     )
 
 
+# [USER-PATCH: cc-backend-followup-20260830] 需求B：两阶段恢复动作——经 run→backend
+# 绑定精确 interrupt 当前 run 的 SDK client。模块级（依赖模块级 _repo/_run_bindings）
+# 以便 E2E 测试直接驱动生产行为。严格豁免链：
+# ① 绑定缺失（前台任务/未绑定/进程重启后的旧 run）→ 不动作；
+# ② try_mark_recovery 原子标记 → 每 run 至多一次；
+# ③ DB 复核 status=running 且 owner/fence/attempt 与绑定时一致（已变化=任务
+#   被 reconciler 接管/F7 重派 → 不动作）；
+# ④ 只动该 run 绑定的 backend 实例（registry 按 conversation 池化，不关其他
+#   会话、不 kill Gateway）；
+# ⑤ 不写成功/失败终态、不重派——interrupt 后由原 Executor/lease/fencing/
+#   terminal CAS 收口。
+def _stall_recover(run_id: str) -> None:
+    if _run_bindings is None:
+        return
+    binding = _run_bindings.try_mark_recovery(run_id)
+    if binding is None:
+        return
+    try:
+        rec = _repo.get(run_id)
+        if rec is None or rec.status != "running":
+            return
+        if (
+            rec.owner_instance_id != binding.owner_instance_id
+            or (binding.attempt_id is not None
+                and rec.attempt_id != binding.attempt_id)
+            # fence 是随续租单调递增的序数（LeaseHeartbeat 每 tick +1），不是
+            # 固定身份——不能用精确相等核对（长静默任务必已续租多次，会被
+            # 永远误豁免）。身份语义由 owner+attempt 承载；DB fence 小于绑定
+            # 初始值才是异常态（被重置/换 attempt），防御性豁免。
+            or rec.fencing_token < (binding.fencing_token or 0)
+        ):
+            logger.info(
+                "stall 恢复豁免（owner/attempt 已变或 fence 异常）run_id=%s", run_id,
+            )
+            return
+        interrupt = getattr(binding.backend, "interrupt_current_run", None)
+        if not callable(interrupt):
+            # 后端不支持温和中断（如 claude_code subprocess 有自身超时兜底）
+            # → 不动作（不 kill 进程、不写终态）
+            logger.info(
+                "stall 恢复豁免（backend=%s 无 interrupt_current_run）run_id=%s",
+                binding.backend_name, run_id,
+            )
+            return
+        interrupt()
+    except Exception as exc:  # noqa: BLE001 — 恢复动作失败不杀 monitor
+        logger.warning("stall 恢复动作异常 run_id=%s: %s", run_id, exc)
+
+
 def _start_reliability_daemons() -> None:
     """启动 §3 观测 daemon + §4.3 探测重派 daemon（幂等，只启动一次）。
 
@@ -416,8 +477,10 @@ def _start_reliability_daemons() -> None:
         _repo,
         stall_threshold_s=_config.cc_progress_stall_threshold_s,
         scan_interval_s=_config.cc_progress_scan_interval_s,
-        auto_cancel=_config.cc_progress_auto_cancel,  # B4 默认 OFF
+        auto_cancel=_config.cc_progress_auto_cancel,  # B4 默认 OFF（恢复链总开关）
+        recovery_grace_s=_config.cc_progress_recovery_grace_s,  # 需求B 二阶段宽限窗
         notify_fn=_alert_feishu,  # B3 复用现有通知设施
+        cancel_fn=_stall_recover,  # 需求B：auto_cancel=True 时两阶段后精确恢复
     )
     _stall_monitor.start()
     if _config.retry_enabled and _precheck is not None:

@@ -34,6 +34,9 @@ PHASE_WAITING_PROVIDER = "waiting_provider"
 PHASE_RATE_LIMITED = "rate_limited"
 PHASE_BACKOFF = "backoff"
 PHASE_STALLED_SUSPECTED = "stalled_suspected"
+# [USER-PATCH: cc-backend-followup-20260830] 需求B：二阶段恢复已触发的持久标记
+# （防重入：phase != stalled_suspected 后续扫描不再触发恢复动作）。
+PHASE_STALLED_RECOVERING = "stalled_recovering"
 
 # 进展性 phase（刷新 last_progress_at；waiting/backoff/stalled 是"无事件"态，
 # 由 monitor 推导，不算进展）
@@ -41,6 +44,10 @@ _PROGRESS_PHASES = frozenset({PHASE_THINKING, PHASE_TOOL_RUNNING})
 
 DEFAULT_STALL_THRESHOLD_S = 600  # B3 默认 600s
 DEFAULT_SCAN_INTERVAL_S = 60
+# [USER-PATCH: cc-backend-followup-20260830] 需求B：二阶段独立宽限窗——首次
+# stalled_suspected 标记后再静默这么久（默认 300s）才允许恢复动作。与阈值
+# 独立配置（recovery_grace_s），两段合计 = 实际最小静默时长（600+300=900s）。
+DEFAULT_RECOVERY_GRACE_S = 300
 # 静默软阈值（waiting_provider 信息态）：超过静默 1/3 阈值即标记"等 provider"，
 # 让 Hermes 在 stalled 之前就能看到"活着但没说话"。
 _WAITING_RATIO = 3
@@ -136,16 +143,33 @@ class ProgressTracker:
 
 
 class StallMonitor:
-    """无进展观测 daemon（B1-B4）。观测模式：只标记 + 告警，不杀任务。
+    """无进展观测 daemon（B1-B4）+ 两阶段安全自愈（followup-20260830 需求B）。
+
+    阶段一（观测，默认始终开启）：静默超 stall_threshold_s → 标
+    stalled_suspected + 事件落库 + 告警，不杀任务。
+
+    阶段二（恢复，auto_cancel=True 且 cancel_fn 注入时才生效）：stalled_
+    suspected 标记后，经独立 recovery_grace_s 宽限窗仍无任何 event/progress
+    （silent_s >= threshold + grace）→ 触发一次恢复动作（cancel_fn(run_id)）。
+    恢复动作应为"精确 interrupt/invalidate 当前 run 绑定的 backend"（tools
+    层经 RunBackendRegistry 解析，见 run_binding.py）——动作后由原 Executor/
+    lease/fencing/terminal CAS 收口终态，本类不写成功/失败终态、不重派。
+
+    每 run 至多触发一次恢复：DB phase 落 stalled_recovering（持久防重入）
+    + 进程内 _recovered 集合（防 phase 被新事件覆盖后二次累积再触发）。
 
     Args:
         repo: 任务仓库。
         stall_threshold_s: 静默判定阈值（默认 600，config cc_progress.stall_threshold_s）。
         scan_interval_s: 扫描周期（默认 60）。
-        auto_cancel: 默认 False（B4）。True 时 stalled → 调 cancel_fn（P3 灰度）。
+        auto_cancel: 默认 False（B4）。True 时启用两阶段恢复链（不是旧版的
+                     "一阶段立即取消"——旧语义会误杀长工具任务，已按施工单
+                     followup-20260830 重定义为两阶段）。
+        recovery_grace_s: 二阶段独立宽限窗（默认 300，config
+                     cc_progress.recovery_grace_s）。
         notify_fn: 告警钩子（飞书经 Hermes 现有通知设施接线，tools 层注入；
                    本模块不 import gateway——cli_agents 保持独立可测）。
-        cancel_fn: auto_cancel=True 时的取消动作（run_id -> None）。
+        cancel_fn: 恢复动作（run_id -> None）。auto_cancel=False 时永不调用。
         now_fn: 时钟注入（测试注水）。
     """
 
@@ -154,6 +178,7 @@ class StallMonitor:
         stall_threshold_s: float = DEFAULT_STALL_THRESHOLD_S,
         scan_interval_s: float = DEFAULT_SCAN_INTERVAL_S,
         auto_cancel: bool = False,
+        recovery_grace_s: float = DEFAULT_RECOVERY_GRACE_S,
         notify_fn: Callable[[str], None] | None = None,
         cancel_fn: Callable[[str], None] | None = None,
         now_fn=utc_now,
@@ -162,11 +187,15 @@ class StallMonitor:
         self._threshold = stall_threshold_s
         self._interval = scan_interval_s
         self._auto_cancel = auto_cancel
+        self._recovery_grace_s = max(0.0, recovery_grace_s)
         self._notify_fn = notify_fn
         self._cancel_fn = cancel_fn
         self._now_fn = now_fn
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        # [需求B] 进程内每 run 一次恢复的防重集合（DB phase 是第一道防线，
+        # 此集合防"phase 被恢复后的新事件覆盖、静默再次累积"的二次触发）。
+        self._recovered: set[str] = set()
 
     # ── 单次扫描（daemon 与测试共用；返回 (stalled, waiting) 计数）──
     def scan_once(self) -> tuple[int, int]:
@@ -174,7 +203,9 @@ class StallMonitor:
         stalled = waiting = 0
         for rec in self._repo.list_running():
             judged = self._judge(rec, now)
-            if judged == PHASE_STALLED_SUSPECTED:
+            # [需求B] stalled_recovering 也计入停滞类（恢复已触发但任务行
+            # 仍 running——终态由 executor 收口前的窗口）。
+            if judged in (PHASE_STALLED_SUSPECTED, PHASE_STALLED_RECOVERING):
                 stalled += 1
             elif judged == PHASE_WAITING_PROVIDER:
                 waiting += 1
@@ -195,8 +226,61 @@ class StallMonitor:
         silent_s = (now - base).total_seconds()
 
         if silent_s >= self._threshold:
-            if rec.phase == PHASE_STALLED_SUSPECTED:
-                return PHASE_STALLED_SUSPECTED  # 已标记，不重复告警（防风暴）
+            # [USER-PATCH: cc-backend-followup-20260830] 需求B：已标记过 stalled
+            # （或已触发过恢复）→ 不重复标记/告警（防风暴），进入二阶段判定。
+            if rec.phase in (PHASE_STALLED_SUSPECTED, PHASE_STALLED_RECOVERING):
+                if (
+                    rec.phase == PHASE_STALLED_SUSPECTED
+                    and self._auto_cancel
+                    and self._cancel_fn is not None
+                    and rec.run_id not in self._recovered
+                    and silent_s >= self._threshold + self._recovery_grace_s
+                ):
+                    # 二阶段恢复：首次 stalled 后又静默了整个独立宽限窗，期间
+                    # 无任何 event/progress（有则 last_event_at 已刷新、
+                    # silent_s 归零；phase 也已被覆盖）→ 允许恢复动作。
+                    # 每 run 至多一次：先置持久 phase + 进程内集合（双保险），
+                    # 再调 cancel_fn；失败也计为已触发（不重试恢复本身——
+                    # 恢复失败说明 backend/loop 异常，重复打扰无益，留给人工）。
+                    self._recovered.add(rec.run_id)
+                    try:
+                        self._repo.update_progress(
+                            rec.run_id, phase=PHASE_STALLED_RECOVERING,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — 标记失败不阻断动作
+                        logger.warning(
+                            "StallMonitor stalled_recovering 标记失败 %s: %s",
+                            rec.run_id, exc,
+                        )
+                    try:
+                        self._repo.add_event(rec.run_id, "stall_recovery_triggered", {
+                            "silent_s": int(silent_s),
+                            "threshold_s": int(self._threshold),
+                            "grace_s": int(self._recovery_grace_s),
+                        })
+                    except Exception as exc:  # noqa: BLE001 — 事件尽力写
+                        logger.warning(
+                            "StallMonitor recovery 事件写入失败 %s: %s",
+                            rec.run_id, exc,
+                        )
+                    self._alert(
+                        f"[CC 可靠性] 停滞任务触发恢复动作（stall_recovery_triggered）\n"
+                        f"run_id: {rec.run_id}\nbackend: {rec.backend}\n"
+                        f"workdir: {rec.workdir}\n静默 {int(silent_s)}s "
+                        f"(阈值 {int(self._threshold)}s + 宽限 "
+                        f"{int(self._recovery_grace_s)}s)。已精确 interrupt 目标 "
+                        f"backend，终态由 executor/lease/fencing 收口。"
+                    )
+                    try:
+                        self._cancel_fn(rec.run_id)
+                    except Exception as exc:  # noqa: BLE001 — 恢复失败不杀 monitor
+                        logger.warning(
+                            "StallMonitor cancel_fn %s 失败: %s", rec.run_id, exc,
+                        )
+                    return PHASE_STALLED_RECOVERING
+                return rec.phase  # stalled_suspected（未到宽限/未开恢复）或 recovering
+
+            # 阶段一：首次超阈值 → 只标 stalled_suspected + 告警（不杀任务）。
             self._repo.update_progress(rec.run_id, phase=PHASE_STALLED_SUSPECTED,
                                        last_event_at=None)
             self._repo.add_event(rec.run_id, "stalled_suspected", {
@@ -211,16 +295,10 @@ class StallMonitor:
                 f"workdir: {rec.workdir}\n静默已 {int(silent_s)}s "
                 f"(阈值 {int(self._threshold)}s)。观测模式：未自动取消，请人工核查。"
             )
-            # B4: auto_cancel 默认 OFF；P3 灰度后才考虑打开
-            if self._auto_cancel and self._cancel_fn is not None:
-                try:
-                    self._cancel_fn(rec.run_id)
-                except Exception as exc:  # noqa: BLE001 — 取消失败不杀 monitor
-                    logger.warning("StallMonitor cancel_fn %s 失败: %s", rec.run_id, exc)
             return PHASE_STALLED_SUSPECTED
 
         if silent_s >= self._threshold / _WAITING_RATIO and rec.phase not in (
-            PHASE_WAITING_PROVIDER, PHASE_STALLED_SUSPECTED
+            PHASE_WAITING_PROVIDER, PHASE_STALLED_SUSPECTED, PHASE_STALLED_RECOVERING
         ):
             # 信息态：活着但一段时间没说话（等 provider 响应）
             self._repo.update_progress(rec.run_id, phase=PHASE_WAITING_PROVIDER)

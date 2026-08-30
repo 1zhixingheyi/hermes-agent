@@ -101,6 +101,9 @@ def test_reliability_defaults_when_missing():
         assert cfg.precheck_timeout_s == 30.0 and cfg.precheck_cache_ttl_s == 60.0
         assert cfg.cc_progress_stall_threshold_s == 600.0
         assert cfg.cc_progress_auto_cancel is False  # B4 默认 OFF
+        # [USER-PATCH: cc-backend-followup-20260830] 需求B：恢复链默认关 +
+        # 独立宽限窗 300s
+        assert cfg.cc_progress_recovery_grace_s == 300.0
         assert cfg.retry_probe_interval_s == 240.0
         assert cfg.retry_success_required == 1
         assert cfg.retry_max_consecutive_failures == 10
@@ -118,6 +121,7 @@ cli_agents:
     stall_threshold_s: 300
     scan_interval_s: 30
     auto_cancel: true
+    recovery_grace_s: 120
   retry:
     enabled: false
     probe_interval_s: 300
@@ -132,6 +136,7 @@ cli_agents:
         assert cfg.cc_progress_stall_threshold_s == 300.0
         assert cfg.cc_progress_scan_interval_s == 30.0
         assert cfg.cc_progress_auto_cancel is True
+        assert cfg.cc_progress_recovery_grace_s == 120.0  # 需求B：可配
         assert cfg.retry_enabled is False
         assert cfg.retry_probe_interval_s == 300.0
         assert cfg.retry_success_required == 2

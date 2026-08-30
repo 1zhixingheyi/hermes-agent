@@ -601,6 +601,23 @@ class ClaudeSDKBackend(BackendBase):
                             exit_code=-1,
                             error=f"ClaudeSDKBackend 429 rate limit: 重试 {self._RATE_LIMIT_MAX_RETRIES} 次后仍被限流",
                         )
+                # [USER-PATCH: cc-backend-followup-20260830] 需求A：确定性模型
+                # 400/model-not-found/model incompatible 零重连。放在 429 判定之后
+                # （"状态 400 + code 1302" 类限流仍走 429 退避，口径不变）、auth/
+                # reconnect 之前（400 是 API 确定性应答，不是凭证竞态也不是连接
+                # 坏——重连/重建 client 用同一模型名，注定再 400）。连接本身没断，
+                # client 状态可信，无需 invalidate。一次失败直接返回终态失败，由
+                # executor 落 failed（exit_code=-1 非限流 → 不进 retry_pending/重派）。
+                if self._is_model_incompatible_error(exc):
+                    logger.error(
+                        "ClaudeSDKBackend: model 错误 (%s: %s) → 零重连，直接终态失败",
+                        type(exc).__name__, exc,
+                    )
+                    return SpawnOutput(
+                        run_id=run_id,
+                        exit_code=-1,
+                        error=f"ClaudeSDKBackend model 错误(零重连): {type(exc).__name__}: {exc}",
+                    )
                 # [USER-PATCH: cc-sdk-selfheal-20260830] R2: 401/auth 类错误（异常形态：
                 # query/receive_response 抛出、message 含 401/403/unauthorized 等）→
                 # 无条件 invalidate（client 在 connect 时把旧 key 烧进 CC 子进程，凭证
@@ -698,6 +715,21 @@ class ClaudeSDKBackend(BackendBase):
                     exit_code=-1,
                     error=f"ClaudeSDKBackend auth 错误: api_error_status={auth_status}，进程内重试 1 次后仍失败",
                 )
+
+            # [USER-PATCH: cc-backend-followup-20260830] 需求A：result 形态的确定性
+            # 模型 400（api_error_status=400，可能是 subtype=success 的假成功形态）
+            # 不得掉进 _is_empty_success 的 3 次空返回重试——模型不存在是配置级
+            # 错误，重试方向错。也不做 auth 的 invalidate+重建（不是凭证问题）。
+            # 直接 break 进入 classify_outcome：其规则 1（api_error_status 优先，
+            # _MODEL_INCOMPATIBLE_STATUSES={400}）输出 failed/model_incompatible
+            # 终态——即"一次失败直接进入现有 outcome 终态"。
+            if self._model_error_status(result) is not None:
+                logger.error(
+                    "ClaudeSDKBackend: result 带 api_error_status=400（model 不兼容，"
+                    "subtype=%s）→ 零重试，交给 classify_outcome 终态收口",
+                    result.get("subtype"),
+                )
+                break
 
             # [USER-PATCH: cc-sdk-empty-success-retry-20260707] Bug B: 秒级空返回 →
             # invalidate client + 重试。CC 返回了 success 但无正文无动作且
@@ -870,6 +902,38 @@ class ClaudeSDKBackend(BackendBase):
             artifacts=artifacts,
         )
 
+    def interrupt_current_run(self, timeout_s: float = 3.0) -> bool:
+        """[USER-PATCH: cc-backend-followup-20260830] 需求B：温和中断当前 in-flight
+        query（后台 SDK 静默自愈的恢复动作）。
+
+        优先精确 interrupt：把 interrupt 协程提交到持久事件循环（query 协程
+        await 挂起时 loop 可调度其他协程），CC 收到中断信号后当前 query 的
+        receive_response 会返回/抛异常——阻塞在 _run_async 的 spawn 线程醒来，
+        走正常出口（result/异常分支）→ executor 的 lease/fencing/terminal CAS
+        收口终态。不动 query_lock（query 正持有它挂在 transport 上）。
+
+        interrupt 失败/超时（transport 半死）→ 退化为 _invalidate_client
+        （interrupt→disconnect 优雅断开），断管同样会让 spawn 线程醒来收口。
+
+        返回 True=interrupt 已送达；False=已退化 invalidate。本方法幂等安全
+        （client 已 None 时直接 False 不动作），每 run 由调用方（RunBackendRegistry.
+        try_mark_recovery + StallMonitor）保证至多触发一次。
+        """
+        client = self._client
+        if client is None or not self._connected:
+            return False
+        try:
+            self._run_async(client.interrupt(), timeout=timeout_s)
+            logger.info("ClaudeSDKBackend: stall 恢复 → interrupt 已送达")
+            return True
+        except Exception as exc:  # noqa: BLE001 — interrupt 失败退化 invalidate
+            logger.warning(
+                "ClaudeSDKBackend: stall 恢复 interrupt 失败 (%s: %s) → invalidate",
+                type(exc).__name__, exc,
+            )
+            self._invalidate_client()
+            return False
+
     def _invalidate_client(self) -> None:
         """[N010: graceful-invalidate-20260705] 优雅中断 client，再断开。
 
@@ -948,6 +1012,61 @@ class ClaudeSDKBackend(BackendBase):
         """
         status = result.get("api_error_status")
         return status if status in (401, 403) else None
+
+    # [USER-PATCH: cc-backend-followup-20260830] 需求A：模型不兼容/不存在的确定性
+    # 特征。结构化 status/code 优先（SDK/HTTP 异常的 status_code/status/code 属性，
+    # httpx.HTTPStatusError 在 .response.status_code）；文本仅守旧回退——关键词
+    # 均含 "model" 词干，天然不受 "14003" 等数字子串干扰（不匹配裸 "400" 子串）。
+    _MODEL_INCOMPATIBLE_MARKERS = (
+        "model not found", "model_not_found", "no such model", "unknown model",
+        "not a valid model", "invalid model", "model does not exist",
+        "model is incompatible", "incompatible model", "model_incompatible",
+    )
+
+    @staticmethod
+    def _model_error_code(exc: BaseException) -> int | None:
+        """结构化状态码提取：异常自带 status_code/status/code（int 或数字 str）。
+
+        返回第一个命中的状态码；无任何结构化属性 → None（调用方走文本回退）。
+        """
+        for obj in (exc, getattr(exc, "response", None)):
+            if obj is None:
+                continue
+            for attr in ("status_code", "status", "code"):
+                v = getattr(obj, attr, None)
+                if isinstance(v, bool):
+                    continue
+                if isinstance(v, int):
+                    return v
+                if isinstance(v, str) and v.strip().isdigit():
+                    return int(v.strip())
+        return None
+
+    @classmethod
+    def _is_model_incompatible_error(cls, exc: BaseException) -> bool:
+        """[USER-PATCH: cc-backend-followup-20260830] 需求A：确定性模型 400 判定。
+
+        - 结构化 status/code == 400 → 命中（确定性 HTTP 应答）；
+        - 有结构化但非 400（如 429/401）→ 不命中（交还对应分支，口径不变）；
+        - 无结构化 → 文本守旧回退：消息含模型不兼容/不存在关键词。
+        命中 = 零重连（不进 429 退避/auth 重试/reconnect），直接终态失败。
+        """
+        code = cls._model_error_code(exc)
+        if code is not None:
+            return code == 400
+        msg = str(exc).lower()
+        return any(kw in msg for kw in cls._MODEL_INCOMPATIBLE_MARKERS)
+
+    @staticmethod
+    def _model_error_status(result: dict[str, Any]) -> int | None:
+        """[USER-PATCH: cc-backend-followup-20260830] 需求A：result 形态模型 400。
+
+        与 classify_outcome 规则1同源同口径（_MODEL_INCOMPATIBLE_STATUSES={400}，
+        api_error_status 优先于 subtype）——拦截 subtype=success 的 400 假成功，
+        防止其掉进空返回重试。返回 400 状态码，否则 None。
+        """
+        status = result.get("api_error_status")
+        return status if status == 400 else None
 
     def _rate_limit_sleep(self, attempt: int) -> None:
         """429 冷却：第 1 次 30s，第 2 次 60s，第 3 次 90s（线性退避）。"""

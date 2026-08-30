@@ -57,6 +57,12 @@ class Executor:
         # 心跳续租间隔；None=LeaseHeartbeat 默认（lease_seconds/3）。回归测试注入
         # 小值以确定性驱动 in-flight renew 与 stop 的交错。
         heartbeat_interval_s: float | None = None,
+        # [USER-PATCH: cc-backend-followup-20260830] 需求B：run→backend 运行期
+        # 绑定表。后台任务（effective_timeout=None）spawn 前 bind、spawn 结束
+        # finally unbind——StallMonitor 两阶段恢复经它精确 interrupt 当前 run
+        # 的 backend（不能 registry 全关/影响同 workdir 其他 conversation）。
+        # None=不绑定（向后兼容旧测试；前台任务不绑定=天然豁免恢复动作）。
+        run_bindings: "RunBackendRegistry | None" = None,
     ) -> None:
         self._backend = backend
         self._repo = repo
@@ -74,6 +80,7 @@ class Executor:
         self._heartbeat_interval_s = (
             None if heartbeat_interval_s is None else max(0.01, heartbeat_interval_s)
         )
+        self._run_bindings = run_bindings
 
     def reap_on_start(self) -> int:
         """启动时收孤儿（红线④）。第一期 repo 通常无 running，空跑。"""
@@ -193,6 +200,7 @@ class Executor:
         # 随续租递增（heartbeat 与结尾共享最新值）。
         fence_holder: list[int] | None = None
         owner: str | None = None
+        attempt_id: str | None = None  # [需求B] 绑定/恢复核对用（无 lease 路径为 None）
         heartbeat = None
         if self._lease is not None:
             owner = self._owner_instance_id or "unknown-owner"
@@ -207,7 +215,7 @@ class Executor:
             last_lease_exc: Exception | None = None
             for attempt_no in range(self._lease_start_attempts):
                 try:
-                    _attempt_id, fence = self._lease.start(
+                    attempt_id, fence = self._lease.start(
                         run_id, logical_task_id=logical, owner_instance_id=owner,
                     )
                     fence_holder = [fence]
@@ -289,6 +297,21 @@ class Executor:
             if timeout is not None
             else (self._default_timeout if use_default_timeout else None)
         )
+        # [USER-PATCH: cc-backend-followup-20260830] 需求B：仅后台任务（无硬超时，
+        # backend timeout=None）绑定 run→backend——前台有 wait_for 超时兜底，绑定
+        # 缺失即恢复豁免。绑定记录 owner/fence/attempt，恢复动作执行前与 DB
+        # 当前值核对（已变化=任务被接管/重派 → 不动作）。
+        run_bound = False
+        if self._run_bindings is not None and effective_timeout is None:
+            self._run_bindings.bind(
+                run_id, self._backend,
+                backend_name=self._backend.backend_name,
+                workdir=workdir,
+                owner_instance_id=owner,
+                fencing_token=fence_holder[0] if fence_holder is not None else None,
+                attempt_id=attempt_id,
+            )
+            run_bound = True
         t0 = time.monotonic()
         # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化 barrier 结果
         # （finally 里赋值——spawn 抛异常时 barrier 先收口、异常继续向上传播，
@@ -309,6 +332,11 @@ class Executor:
                 on_event=tracker.on_event,  # [USER-PATCH: cc-reliability-v2-20260821] 批次2 §3
             )
         finally:
+            # [USER-PATCH: cc-backend-followup-20260830] 需求B：执行结束（成功/
+            # 失败/抛异常）必须解除绑定，防泄漏——恢复动作只对 in-flight query
+            # 有意义，spawn 返回即使命完成。
+            if run_bound:
+                self._run_bindings.unbind(run_id)
             if heartbeat is not None:
                 # [USER-PATCH: cc-reliability-a3-20260822] A3 Major-1：最终化与
                 # 心跳建立真正 barrier——drain 等心跳线程完全退出后才返回。线程
