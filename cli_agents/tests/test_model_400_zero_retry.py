@@ -1,5 +1,14 @@
 """[USER-PATCH: cc-backend-followup-20260830] 需求A 回归：确定性模型 400 零重连。
 
+[USER-PATCH: ccsdk-a1fix-20260830] G1/G4 修订：
+- G1（Codex 复审实锤）：SDK 0.2.144 的 ResultError 把 HTTP 状态放
+  api_error_status 属性（无 status_code/status/code），裸 "API Error: 400"
+  文本无模型关键词——旧实现提取不到 → 误入 reconnect。已增读
+  api_error_status（getattr 防御，兼容旧字段）；原 :171 用例锁死的
+  "无模型关键词 400 重连一次" 是错误行为，已改为断言零重连。
+- G4 决策落档：401/403 定案 "invalidate → 重建 → 重试一次"（有界单次），
+  零重试的只有 400 模型不兼容。
+
 施工单 cc-backend-reliability-followup-20260830 需求 A：
 - 明确的模型不兼容/模型不存在 400（结构化 status/code 优先，文本仅守旧回退）
   不得进入连接重试、auth 重试、429 退避或 retry_pending；一次失败直接进入
@@ -7,7 +16,8 @@
 - 边界：401/403 保持 0ac57d6462 语义（最多 1 次立即重建）；429/1302/1308
   保持 30/60/90 ×3；`14003` 等数字不得被 `400` 子串误判；网络断连仍只重连一次。
 
-测试全部用假异常/假 result 注入（无真实 API 调用）。
+测试全部用假异常/假 result 注入（无真实 API 调用）；ResultError 用例直接
+构造 SDK 真实异常类（不调 API，只取其属性形态）。
 """
 
 from unittest.mock import patch
@@ -168,22 +178,72 @@ def test_14003_not_misjudged_as_model_400():
     assert mock_q.call_count == 2  # 首次 + 重连 1 次（现状语义保持）
 
 
-def test_plain_400_text_without_model_marker_still_reconnects():
-    """裸 "400" 文本但无模型关键词（非明确模型错误）→ 保守走 reconnect 1 次
-    （文本回退只认模型关键词，防误伤其他 400 语义）。"""
+def test_plain_400_text_without_model_marker_zero_reconnect():
+    """[USER-PATCH: ccsdk-a1fix-20260830] G1 修正原 :171 用例——它锁死的是
+    错误行为（要求无模型关键词的 400 重连一次）。改为真实形态：异常带
+    api_error_status=400（SDK 0.2.144 ResultError 的载体字段）、message 是
+    裸 "API Error: 400"（无模型关键词）→ 必须判模型 400、零重连。
+    Red/Green 锚点：临时移除 _model_error_code 对 api_error_status 的读取，
+    本用例必须变红（会 reconnect 一次）。"""
+    class _ResultErrorLike400(RuntimeError):
+        # 与 SDK ResultError 同构：只有 api_error_status，无 status_code/status/code
+        api_error_status = 400
+
     b = ClaudeSDKBackend()
     seq = _seq_query([
-        RuntimeError("API Error: 400 bad request"),
-        _GOOD_RESULT,
+        _ResultErrorLike400("API Error: 400 bad request"),
+        _GOOD_RESULT,  # Red 态（读不到 api_error_status）下会被 reconnect 消费
     ])
-    with patch.object(b, "_ensure_client"), \
-         patch.object(b, "_invalidate_client"), \
+    with patch.object(b, "_ensure_client") as mock_ensure, \
+         patch.object(b, "_invalidate_client") as mock_inv, \
          patch.object(b, "_async_query", side_effect=seq) as mock_q, \
          patch.object(b, "_is_reconnectable", return_value=True):
         out = b.spawn("t", timeout=5)
 
-    assert out.exit_code == 0
-    assert mock_q.call_count == 2
+    assert out.exit_code == -1
+    assert "model 错误" in (out.error or "") and "零重连" in (out.error or "")
+    assert mock_q.call_count == 1          # 零重连（G1 修复核心断言）
+    assert mock_ensure.call_count == 1     # 只有 spawn 头部那次，无重建
+    mock_inv.assert_not_called()           # 连接没断，不 invalidate
+
+
+def test_real_result_error_api_error_status_400_zero_reconnect():
+    """[USER-PATCH: ccsdk-a1fix-20260830] G1 补用例：真实 ResultError 形态
+    （api_error_status=400、无 status_code/status/code、文本无模型关键词）
+    → 判模型 400、零重连、outcome=model_incompatible。Codex 复审实锤的
+    直接反例：SDK 0.2.144 ResultError 只带 api_error_status（_errors.py），
+    旧实现读取不到 → 落 _is_reconnectable 重连。"""
+    from claude_agent_sdk import ResultError
+
+    b = ClaudeSDKBackend()
+    # 真实 SDK 异常类：api_error_status 从 data dict 提取（与生产路径同构）
+    exc = ResultError(
+        "API Error: 400",
+        data={"subtype": "api_error", "api_error_status": 400,
+              "result": "API Error: 400", "errors": []},
+    )
+    assert exc.api_error_status == 400          # SDK 形态前提自检
+    assert getattr(exc, "status_code", None) is None
+    assert getattr(exc, "code", None) is None
+
+    seq = _seq_query([exc, _GOOD_RESULT])  # _GOOD_RESULT：Red 态下被重连消费
+    with patch.object(b, "_ensure_client") as mock_ensure, \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq) as mock_q, \
+         patch.object(b, "_is_reconnectable", return_value=True):
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert "model 错误" in (out.error or "") and "零重连" in (out.error or "")
+    assert mock_q.call_count == 1          # 零重连（G1 修复核心断言）
+    assert mock_ensure.call_count == 1     # 只有 spawn 头部那次，无重建
+    mock_inv.assert_not_called()           # 连接没断，不 invalidate
+    # outcome artifact：failed/model_incompatible（executor 落 tasks.outcome）
+    outcome_arts = [a for a in out.artifacts
+                    if isinstance(a, dict) and a.get("type") == "outcome"]
+    assert outcome_arts, "异常路径应带 outcome artifact"
+    assert outcome_arts[0]["outcome"] == "failed"
+    assert outcome_arts[0]["error_category"] == "model_incompatible"
 
 
 def test_structured_429_code_does_not_hit_model_branch(monkeypatch):
@@ -220,11 +280,14 @@ def test_rate_limit_text_beats_model_branch_when_both_markers():
         monkeypatch.undo()
 
 
-# ── 与 0ac 语义（401/403）不冲突 ──────────────────────────
+# ── 与 401/403 定案语义（G4：invalidate → 重建 → 重试一次）不冲突 ──
 
-def test_auth_401_semantics_unchanged_with_model_branch_present():
-    """复核：新增模型 400 分支后，401/403 的 invalidate + 立即重建 1 次语义
-    （0ac57d6462）原样保留。"""
+def test_auth_401_invalidate_rebuild_single_retry_decided_semantics():
+    """[USER-PATCH: ccsdk-a1fix-20260830] G4 定案对齐：401/403 = invalidate →
+    重建 → 重试一次（有界单次，0ac57d6462 语义保持）。理由（决策落档于
+    claude_sdk.py auth 分支注释）：重建时 connect 重读 settings/env
+    （apiKeyHelper），failoverd 已轮换的新 key 在本次重试即生效；零重试的
+    只有 400 模型不兼容。新增模型 400 分支不改变该行为。"""
     b = ClaudeSDKBackend()
     seq = _seq_query([
         RuntimeError("HTTP 401 Unauthorized"),  # 旧 key 凭证失效

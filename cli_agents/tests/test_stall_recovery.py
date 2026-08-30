@@ -8,6 +8,14 @@
 - 恢复动作精确 interrupt 当前 run 绑定的 backend；每 run 至多一次；终态由
   executor/lease/fencing/terminal CAS 收口；run→backend 绑定执行结束解除。
 
+[USER-PATCH: ccsdk-a1fix-20260830] G2/G3 增补（Codex 复审 followup round2）：
+- G3 防抖：恢复条件须连续 2 个扫描周期、实际间隔 ≥ recovery_grace_s/2 都
+  满足才真正 interrupt（长工具误杀防护最小实现）——测试需注水时钟推进。
+- G2 事件四态：requested → sent → confirmed/failed。豁免（无绑定/身份不
+  匹配/不支持 interrupt）必须落 failed 事件而非成功假象；confirmed 只在
+  run 真正进入终态后写。cancel_fn 返回 {"status": ...} 协议被消费。
+  旧 stall_recovery_triggered 事件已移除。
+
 Fake 声明（无真实 API/SDK 调用）：
 - 单元部分：临时 sqlite TaskRepository + 注水时间戳 + 注入 cancel_fn 记录调用。
 - E2E 部分：真实 TaskRepository / BackendRegistry / Executor / LeaseManager /
@@ -58,6 +66,24 @@ def _monitor(repo, cancels, **kw):
         repo, stall_threshold_s=600, scan_interval_s=0.05,
         notify_fn=lambda text: None, cancel_fn=cancels.append, **kw,
     )
+
+
+class _Clock:
+    """[ccsdk-a1fix-20260830] G3 可注水时钟：防抖要求两次判定间真实时间差
+    ≥ recovery_grace_s/2，真实时钟跨毫秒——必须显式 advance。"""
+
+    def __init__(self):
+        self.t = utc_now()
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds: float):
+        self.t += timedelta(seconds=seconds)
+
+
+def _events(repo, rid, event_type):
+    return repo.list_events(run_id=rid, event_type=event_type)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -116,18 +142,24 @@ def test_grace_window_recovery_blocks_cancel(repo):
 
 
 def test_recovery_triggered_only_once(repo):
-    """负向⑤：恢复动作每 run 至多一次——触发后再扫描（静默更久/phase 仍
-    stalled 类）不重复调用。"""
+    """负向⑤ + [ccsdk-a1fix-20260830] G3：恢复动作每 run 至多一次——触发后
+    再扫描（静默更久/phase 仍 stalled 类）不重复调用。触发本身需防抖通过
+    （连续 2 个扫描周期、间隔 ≥ grace/2=150s；旧版单周期即触发已废弃）。"""
     cancels = []
     rid = "cc-y-b5"
     _insert_running(repo, run_id=rid,
                     last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
-    m = _monitor(repo, cancels, auto_cancel=True)
+    clock = _Clock()
+    m = _monitor(repo, cancels, now_fn=clock, auto_cancel=True)
     m.scan_once()  # 1000s ≥ 600 → 首次标记
-    m.scan_once()  # 仍 1000s ≥ 600+300 → 触发恢复
+    m.scan_once()  # ≥ 600+300 → G3 防抖第 1 周期（仅 arm，不调用）
+    assert cancels == []
+    clock.advance(150)
+    m.scan_once()  # 防抖通过 → 触发恢复
     assert cancels == [rid]
     assert repo.get(rid).phase == PHASE_STALLED_RECOVERING
     repo.update_progress(rid, last_event_at=fmt_ts(utc_now() - timedelta(seconds=3000)))
+    clock.advance(150)
     m.scan_once()
     m.scan_once()
     assert cancels == [rid]  # 不重复
@@ -147,19 +179,213 @@ def test_recovery_disabled_by_default(repo):
 
 
 def test_custom_grace_window_respected(repo):
-    """recovery_grace_s 可配：grace=60 时静默 700s（>600+60? 否，660 才够）
-    不触发；≥660 触发。"""
+    """recovery_grace_s 可配 + [ccsdk-a1fix-20260830] G3：grace=60 时静默
+    630s（<660）不触发；≥660 后还需防抖（间隔 ≥ 60/2=30s 的第 2 周期）才触发。"""
     cancels = []
     rid = "cc-y-b7"
     _insert_running(repo, run_id=rid,
                     last_event_at=fmt_ts(utc_now() - timedelta(seconds=630)))
-    m = _monitor(repo, cancels, auto_cancel=True, recovery_grace_s=60)
+    clock = _Clock()
+    m = _monitor(repo, cancels, now_fn=clock, auto_cancel=True, recovery_grace_s=60)
     m.scan_once()  # 630 ≥ 600 → 标记
-    m.scan_once()  # 630 < 660 → 未到宽限，不触发
+    m.scan_once()  # 630 < 660 → 未到宽限，不触发（防抖也未 arm）
     assert cancels == []
     repo.update_progress(rid, last_event_at=fmt_ts(utc_now() - timedelta(seconds=665)))
-    m.scan_once()  # 665 ≥ 660 → 触发
+    m.scan_once()  # 665 ≥ 660 → 恢复条件满足 → 防抖第 1 周期（arm）
+    assert cancels == []
+    clock.advance(30)  # ≥ 60/2 = 30
+    m.scan_once()  # 防抖通过 → 触发
     assert cancels == [rid]
+
+
+# ═══════════════════════════════════════════════════════════
+# A2. [ccsdk-a1fix-20260830] G3 防抖专测（长工具误杀防护最小实现）
+# ═══════════════════════════════════════════════════════════
+
+def test_debounce_requires_two_scans_with_real_gap(repo):
+    """G3 核心：恢复条件单周期满足只 arm；同刻第 2 次扫描（间隔 0 <
+    grace/2）不触发；间隔 ≥ grace/2 的第 2 次扫描才真正 interrupt。"""
+    cancels = []
+    rid = "cc-y-d1"
+    _insert_running(repo, run_id=rid,
+                    last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
+    clock = _Clock()
+    m = _monitor(repo, cancels, now_fn=clock, auto_cancel=True)
+    m.scan_once()  # 标记 stalled_suspected
+    m.scan_once()  # 满足恢复条件 → arm（第 1 周期）
+    assert cancels == []
+    m.scan_once()  # 仍同刻（间隔 0 < 150）→ 不触发
+    assert cancels == []
+    clock.advance(150)
+    m.scan_once()  # 间隔 150 ≥ 150 → 触发
+    assert cancels == [rid]
+
+
+def test_debounce_gap_boundary_half_grace(repo):
+    """G3 边界：间隔 149s（< grace/2=150）不触发；再过 1s（=150）触发。"""
+    cancels = []
+    rid = "cc-y-d2"
+    _insert_running(repo, run_id=rid,
+                    last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
+    clock = _Clock()
+    m = _monitor(repo, cancels, now_fn=clock, auto_cancel=True)
+    m.scan_once()  # 标记
+    m.scan_once()  # arm
+    clock.advance(149)
+    m.scan_once()  # 149 < 150 → 不触发
+    assert cancels == []
+    clock.advance(1)
+    m.scan_once()  # 与 arm 时刻差 150 → 触发
+    assert cancels == [rid]
+
+
+def test_debounce_resets_when_task_speaks_again(repo):
+    """G3 "连续"语义：arm 后任务说话（silent 归零）→ 防抖重置——再次停滞
+    需从 arm 重新走满 2 周期 + 间隔，不能沿用旧 armed 时刻提前触发。"""
+    cancels = []
+    rid = "cc-y-d3"
+    _insert_running(repo, run_id=rid,
+                    last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
+    clock = _Clock()
+    m = _monitor(repo, cancels, now_fn=clock, auto_cancel=True)
+    m.scan_once()  # 标记
+    m.scan_once()  # arm
+    # 任务说话（tracker 会写 phase + 刷新 last_event_at）
+    repo.update_progress(rid, phase="tool_running",
+                         last_event_at=fmt_ts(utc_now() - timedelta(seconds=10)))
+    m.scan_once()  # silent=10 < 600 → 防抖重置
+    assert rid not in m._recover_armed
+    assert cancels == []
+    # 再次停滞满 threshold+grace：须重新"标记 → arm → 间隔 → 触发"
+    repo.update_progress(rid, last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
+    m.scan_once()  # phase=tool_running → 重新标 stalled_suspected
+    m.scan_once()  # 重新 arm（第 1 周期）
+    assert cancels == []
+    m.scan_once()  # 间隔 0 → 仍不触发（若 armed 未重置则可能提前触发）
+    assert cancels == []
+    clock.advance(150)
+    m.scan_once()  # 触发
+    assert cancels == [rid]
+
+
+# ═══════════════════════════════════════════════════════════
+# A3. [ccsdk-a1fix-20260830] G2 恢复事件四态（防假成功）专测
+# ═══════════════════════════════════════════════════════════
+
+def _armed_monitor(repo, cancel_fn, rid, clock, **kw):
+    """构造 auto_cancel=True 的 monitor 并把 run 推到"防抖已过、即将触发"处
+    （stalled_suspected 已标记 + 恢复条件已 arm），返回 monitor。"""
+    kw.setdefault("notify_fn", lambda text: None)
+    repo.update_progress(rid, last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
+    m = StallMonitor(
+        repo, stall_threshold_s=600, scan_interval_s=0.05,
+        auto_cancel=True, cancel_fn=cancel_fn, now_fn=clock, **kw,
+    )
+    m.scan_once()  # 标记 stalled_suspected
+    m.scan_once()  # arm
+    clock.advance(150)
+    return m
+
+
+def test_recovery_failed_events_when_cancel_fn_reports_failure(repo):
+    """G2 核心：cancel_fn 返回 failed（生产闭包的豁免分支——无绑定/身份
+    不匹配/不支持 interrupt 都长这样）→ 事件链必须出现 requested + failed，
+    不得出现 sent/triggered 成功假象。"""
+    rid = "cc-y-e1"
+    _insert_running(repo, run_id=rid)
+    alerts = []
+
+    def _cancel(run_id):
+        return {"status": "failed", "reason": "无 run→backend 绑定（前台任务/已解绑）"}
+
+    clock = _Clock()
+    m = _armed_monitor(repo, _cancel, rid, clock, notify_fn=alerts.append)
+    m.scan_once()  # 防抖通过 → 触发
+    assert len(_events(repo, rid, "stall_recovery_requested")) == 1
+    failed = _events(repo, rid, "stall_recovery_failed")
+    assert len(failed) == 1
+    assert "无 run→backend 绑定" in failed[0]["payload"]["reason"]
+    assert _events(repo, rid, "stall_recovery_sent") == []
+    assert _events(repo, rid, "stall_recovery_triggered") == []  # 旧假成功事件
+    assert any("未动作" in a or "失败" in a for a in alerts)
+    assert repo.get(rid).phase == PHASE_STALLED_RECOVERING  # 流程已启动（防重入）
+
+
+def test_recovery_failed_event_when_cancel_fn_raises(repo):
+    """G2：cancel_fn 抛异常 → requested + failed（reason 含异常），monitor 不死。"""
+    rid = "cc-y-e2"
+    _insert_running(repo, run_id=rid)
+
+    def _cancel(run_id):
+        raise RuntimeError("boom in recovery")
+
+    clock = _Clock()
+    m = _armed_monitor(repo, _cancel, rid, clock)
+    m.scan_once()  # 触发（cancel_fn 抛异常被捕获）
+    assert len(_events(repo, rid, "stall_recovery_requested")) == 1
+    failed = _events(repo, rid, "stall_recovery_failed")
+    assert len(failed) == 1
+    assert "boom in recovery" in failed[0]["payload"]["reason"]
+    assert _events(repo, rid, "stall_recovery_sent") == []
+    # monitor 存活：再扫描不炸
+    clock.advance(150)
+    m.scan_once()
+
+
+def test_recovery_sent_then_confirmed_event_chain(repo):
+    """G2：cancel_fn 报 sent → requested + sent；run 进入终态后的下一轮扫描
+    才落 confirmed（confirmed 只在终态确认后写）。"""
+    rid = "cc-y-e3"
+    _insert_running(repo, run_id=rid)
+
+    def _cancel(run_id):
+        return {"status": "sent", "interrupt_delivered": True}
+
+    clock = _Clock()
+    m = _armed_monitor(repo, _cancel, rid, clock)
+    m.scan_once()  # 触发
+    assert len(_events(repo, rid, "stall_recovery_requested")) == 1
+    sent = _events(repo, rid, "stall_recovery_sent")
+    assert len(sent) == 1
+    assert sent[0]["payload"].get("interrupt_delivered") is True
+    assert _events(repo, rid, "stall_recovery_confirmed") == []  # 未终态不写
+
+    repo.update_status(rid, "failed", error="executor 收口")
+    clock.advance(10)  # confirm 窗口内
+    m.scan_once()
+    confirmed = _events(repo, rid, "stall_recovery_confirmed")
+    assert len(confirmed) == 1
+    assert confirmed[0]["payload"]["final_status"] == "failed"
+    # 确认后不再重复确认
+    clock.advance(10)
+    m.scan_once()
+    assert len(_events(repo, rid, "stall_recovery_confirmed")) == 1
+
+
+def test_recovery_sent_timeout_unconfirmed_failed_event(repo):
+    """G2：sent 后 confirm 窗口（max(grace,60)=300s）超时仍 running →
+    failed(unconfirmed) 事件 + 告警（interrupt 没让阻塞流退出，需人工）。"""
+    rid = "cc-y-e4"
+    _insert_running(repo, run_id=rid)
+    alerts = []
+
+    def _cancel(run_id):
+        return {"status": "sent", "interrupt_delivered": True}
+
+    clock = _Clock()
+    m = _armed_monitor(repo, _cancel, rid, clock, notify_fn=alerts.append)
+    m.scan_once()  # 触发 sent
+    assert _events(repo, rid, "stall_recovery_failed") == []
+    clock.advance(301)  # 超过 confirm 窗 300s，run 仍 running
+    m.scan_once()
+    failed = _events(repo, rid, "stall_recovery_failed")
+    assert len(failed) == 1
+    assert "confirm 窗口" in failed[0]["payload"]["reason"]
+    assert any("仍未确认终态" in a for a in alerts)
+    # 超时判定一次性：不再重复落
+    clock.advance(10)
+    m.scan_once()
+    assert len(_events(repo, rid, "stall_recovery_failed")) == 1
 
 
 # ═══════════════════════════════════════════════════════════
@@ -229,16 +455,18 @@ class _CountingBackend:
 
 
 def _drive_recover(repo, reg, run_id):
+    """[ccsdk-a1fix-20260830] G2：返回 _stall_recover 的结果 dict——豁免/
+    sent 状态由调用方断言（修复"豁免静默 return、调用方不知情"）。"""
     import tools.cc_agent_tool as tool_mod
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(tool_mod, "_repo", repo)
         mp.setattr(tool_mod, "_run_bindings", reg)
-        tool_mod._stall_recover(run_id)
+        return tool_mod._stall_recover(run_id)
 
 
 def test_recover_skips_when_owner_fence_changed(repo):
     """负向④（闭包级）：DB 当前 owner/fence 与绑定时不一致（任务已被接管/
-    重派）→ 不 interrupt。"""
+    重派）→ 不 interrupt，且 [G2] 返回 failed + 原因（不再静默）。"""
     reg = RunBackendRegistry()
     b = _CountingBackend()
     rid = "cc-y-c1"
@@ -249,12 +477,14 @@ def test_recover_skips_when_owner_fence_changed(repo):
                        lease_expires_at=fmt_ts(utc_now() + timedelta(seconds=300)))
     reg.bind(rid, b, owner_instance_id="inst-me", fencing_token=7,
              attempt_id="att-1")
-    _drive_recover(repo, reg, rid)
+    ret = _drive_recover(repo, reg, rid)
     assert b.interrupt_calls == 0
+    assert ret["status"] == "failed"
+    assert "身份已变" in ret["reason"]
 
 
 def test_recover_skips_when_attempt_changed(repo):
-    """attempt_id 已变（F7 重派新 attempt）→ 不 interrupt。"""
+    """attempt_id 已变（F7 重派新 attempt）→ 不 interrupt，[G2] 返回 failed。"""
     reg = RunBackendRegistry()
     b = _CountingBackend()
     rid = "cc-y-c2"
@@ -266,33 +496,40 @@ def test_recover_skips_when_attempt_changed(repo):
     )
     reg.bind(rid, b, owner_instance_id="inst-me", fencing_token=fence,
              attempt_id="att-old")  # 绑定的是旧 attempt
-    _drive_recover(repo, reg, rid)
+    ret = _drive_recover(repo, reg, rid)
     assert b.interrupt_calls == 0
+    assert ret["status"] == "failed"
+    assert "身份已变" in ret["reason"]
 
 
 def test_recover_skips_when_task_terminal(repo):
-    """任务已终态（failed）→ 不 interrupt。"""
+    """任务已终态（failed）→ 不 interrupt，[G2] 返回 failed。"""
     reg = RunBackendRegistry()
     b = _CountingBackend()
     rid = "cc-y-c3"
     _insert_running(repo, run_id=rid)
     repo.update_status(rid, "failed", error="done elsewhere")
     reg.bind(rid, b, owner_instance_id=None, fencing_token=None)
-    _drive_recover(repo, reg, rid)
+    ret = _drive_recover(repo, reg, rid)
     assert b.interrupt_calls == 0
+    assert ret["status"] == "failed"
+    assert "非 running" in ret["reason"]
 
 
 def test_recover_skips_when_not_bound(repo):
-    """绑定缺失（前台任务 / 进程重启后的旧 run）→ 不动作（fail-safe）。"""
+    """绑定缺失（前台任务 / 进程重启后的旧 run）→ 不动作（fail-safe），
+    [G2] 返回 failed + "无绑定"（Codex 复审：无绑定不得伪装成功）。"""
     reg = RunBackendRegistry()
     rid = "cc-y-c4"
     _insert_running(repo, run_id=rid)
-    _drive_recover(repo, reg, rid)  # 无绑定，不抛不动作
+    ret = _drive_recover(repo, reg, rid)  # 无绑定，不抛不动作
+    assert ret["status"] == "failed"
+    assert "无 run→backend 绑定" in ret["reason"]
 
 
 def test_recover_skips_backend_without_interrupt(repo):
     """backend 无 interrupt_current_run（如 claude_code subprocess）→ 不动作
-    （不 kill 进程、不写终态）。"""
+    （不 kill 进程、不写终态），[G2] 返回 failed + 不支持原因。"""
     reg = RunBackendRegistry()
 
     class _NoInterruptBackend:  # 模拟不支持温和中断的后端（如 subprocess 型）
@@ -306,13 +543,16 @@ def test_recover_skips_backend_without_interrupt(repo):
                        lease_expires_at=fmt_ts(utc_now() + timedelta(seconds=300)))
     reg.bind(rid, b, owner_instance_id="inst-me", fencing_token=1,
              attempt_id="att-1")
-    _drive_recover(repo, reg, rid)
-    # 未中断（唯一断言：不抛异常且无副作用）
+    ret = _drive_recover(repo, reg, rid)
+    # 未中断（唯一行为断言：不抛异常且无副作用）
     assert repo.get(rid).status == "running"
+    assert ret["status"] == "failed"
+    assert "不支持 interrupt_current_run" in ret["reason"]
 
 
 def test_recover_interrupts_when_consistent(repo):
-    """owner/fence/attempt 一致 + running → 精确 interrupt 该 backend。"""
+    """owner/fence/attempt 一致 + running → 精确 interrupt 该 backend，
+    [G2] 返回 sent + interrupt_delivered。"""
     reg = RunBackendRegistry()
     b = _CountingBackend()
     rid = "cc-y-c6"
@@ -324,11 +564,40 @@ def test_recover_interrupts_when_consistent(repo):
     )
     reg.bind(rid, b, owner_instance_id="inst-me", fencing_token=fence,
              attempt_id="att-1")
-    _drive_recover(repo, reg, rid)
+    ret = _drive_recover(repo, reg, rid)
     assert b.interrupt_calls == 1
-    # 每 run 一次：闭包级再驱动也拿不到绑定
-    _drive_recover(repo, reg, rid)
+    assert ret["status"] == "sent" and ret["interrupt_delivered"] is True
+    # 每 run 一次：闭包级再驱动也拿不到绑定（且报告 failed 已尝试过）
+    ret2 = _drive_recover(repo, reg, rid)
     assert b.interrupt_calls == 1
+    assert ret2["status"] == "failed"
+    assert "已尝试过" in ret2["reason"]
+
+
+def test_recover_failed_result_when_interrupt_raises(repo):
+    """[ccsdk-a1fix-20260830] G2：interrupt_current_run 抛异常 → 返回 failed
+    + 异常细节（不抛出、不杀调用方），backend 保持绑定语义。"""
+    reg = RunBackendRegistry()
+
+    class _BrokenBackend:
+        backend_name = "claude_sdk"
+
+        def interrupt_current_run(self, timeout_s: float = 3.0) -> bool:
+            raise RuntimeError("interrupt transport broken")
+
+    b = _BrokenBackend()
+    rid = "cc-y-c8"
+    _insert_running(repo, run_id=rid)
+    fence = repo.start_attempt(
+        rid, logical_task_id=rid, attempt_id="att-1",
+        owner_instance_id="inst-me",
+        lease_expires_at=fmt_ts(utc_now() + timedelta(seconds=300)),
+    )
+    reg.bind(rid, b, owner_instance_id="inst-me", fencing_token=fence,
+             attempt_id="att-1")
+    ret = _drive_recover(repo, reg, rid)
+    assert ret["status"] == "failed"
+    assert "interrupt transport broken" in ret["reason"]
 
 
 def test_recover_still_works_after_lease_renewal(repo):
@@ -421,9 +690,11 @@ def _e2e_stack(tmpdir):
 
 
 def test_e2e_stalled_background_task_recovers_and_executor_finalizes():
-    """E2E 主链：后台任务卡死（spawn 永久阻塞）→ 阶段一标记 → 阶段二经
-    生产恢复闭包精确 interrupt → spawn 醒来 → executor 以 lease/fencing/terminal
-    CAS 收口 failed 终态 → 绑定解除。StallMonitor 全程不写终态、不重派。"""
+    """E2E 主链：后台任务卡死（spawn 永久阻塞）→ 阶段一标记 → 阶段二（G3
+    防抖：连续 2 周期 + 间隔 ≥150s）经生产恢复闭包精确 interrupt → spawn
+    醒来 → executor 以 lease/fencing/terminal CAS 收口 failed 终态 → 绑定
+    解除。StallMonitor 全程不写终态、不重派。[G2] 事件四态全链断言：
+    requested → sent → confirmed（终态后的下一轮扫描）。"""
     tmpdir = tempfile.mkdtemp()
     repo, registry, bindings, make_executor = _e2e_stack(tmpdir)
     fake_a = FakeStuckBackend()
@@ -453,13 +724,14 @@ def test_e2e_stalled_background_task_recovers_and_executor_finalizes():
     binding = bindings.resolve(run_id)
     assert binding is not None and binding.backend is fake_a
 
+    clock = _Clock()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(tool_mod, "_repo", repo)
         mp.setattr(tool_mod, "_run_bindings", bindings)
         monitor = StallMonitor(
             repo, stall_threshold_s=600, scan_interval_s=0.05,
             auto_cancel=True, recovery_grace_s=300,
-            notify_fn=lambda text: None,
+            notify_fn=lambda text: None, now_fn=clock,
             cancel_fn=tool_mod._stall_recover,  # 生产恢复闭包
         )
         # 阶段一：注水静默 700s → 只标记
@@ -470,10 +742,13 @@ def test_e2e_stalled_background_task_recovers_and_executor_finalizes():
         assert repo.get(run_id).phase == PHASE_STALLED_SUSPECTED
         assert fake_a.interrupt_calls == 0  # 阶段一不恢复
 
-        # 阶段二：注水静默 1000s（≥600+300）→ 恢复触发
+        # 阶段二：注水静默 1000s（≥600+300）→ G3 防抖第 1 周期（arm）
         repo.update_progress(run_id, last_event_at=fmt_ts(
             utc_now() - timedelta(seconds=1000)))
         monitor.scan_once()
+        assert fake_a.interrupt_calls == 0  # 防抖未过，不 interrupt
+        clock.advance(150)  # 间隔 ≥ grace/2 = 150s
+        monitor.scan_once()  # 防抖通过 → 恢复触发（sent）
         assert fake_a.interrupt_calls == 1
 
     t.join(timeout=15)
@@ -484,9 +759,18 @@ def test_e2e_stalled_background_task_recovers_and_executor_finalizes():
     assert rec.status == "failed"
     assert out_box["out"].exit_code == -1
     assert "interrupted" in (out_box["out"].error or "")
-    # 恢复事件落库（审计）
-    evts = repo.list_events(run_id=run_id, event_type="stall_recovery_triggered")
-    assert len(evts) == 1
+    # [G2] 恢复事件四态落库（审计）：requested → sent → confirmed
+    clock.advance(10)  # confirm 窗口内；run 已终态
+    monitor.scan_once()  # pending_confirm 轮询 → confirmed
+    assert len(_events(repo, run_id, "stall_recovery_requested")) == 1
+    sent = _events(repo, run_id, "stall_recovery_sent")
+    assert len(sent) == 1
+    assert sent[0]["payload"].get("interrupt_delivered") is True
+    confirmed = _events(repo, run_id, "stall_recovery_confirmed")
+    assert len(confirmed) == 1
+    assert confirmed[0]["payload"]["final_status"] == "failed"
+    assert _events(repo, run_id, "stall_recovery_failed") == []
+    assert _events(repo, run_id, "stall_recovery_triggered") == []  # 旧假成功事件
     # 绑定解除（执行结束防泄漏）
     assert bindings.resolve(run_id) is None
     # registry 未全关、backend 未被 close（精确 interrupt 不是 registry 级清理）
@@ -528,12 +812,13 @@ def test_e2e_recovery_scopes_to_target_conversation_only():
         utc_now() - timedelta(seconds=10)))
 
     import tools.cc_agent_tool as tool_mod
+    clock = _Clock()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(tool_mod, "_repo", repo)
         mp.setattr(tool_mod, "_run_bindings", bindings)
         monitor = StallMonitor(
             repo, stall_threshold_s=600, scan_interval_s=0.05,
-            auto_cancel=True, recovery_grace_s=300,
+            auto_cancel=True, recovery_grace_s=300, now_fn=clock,
             notify_fn=lambda text: None, cancel_fn=tool_mod._stall_recover,
         )
         monitor.scan_once()  # a 标记（b 静默 10s 不标记）
@@ -541,7 +826,10 @@ def test_e2e_recovery_scopes_to_target_conversation_only():
         assert repo.get(rid_b).phase != PHASE_STALLED_SUSPECTED
         repo.update_progress(rid_a, last_event_at=fmt_ts(
             utc_now() - timedelta(seconds=1000)))
-        monitor.scan_once()  # a 恢复触发
+        monitor.scan_once()  # a 满足恢复条件 → G3 防抖 arm
+        assert fake_a.interrupt_calls == 0
+        clock.advance(150)
+        monitor.scan_once()  # 防抖通过 → a 恢复触发
 
     assert fake_a.interrupt_calls == 1
     assert fake_b.interrupt_calls == 0        # 只回收目标 conversation

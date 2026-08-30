@@ -342,6 +342,13 @@ class ClaudeSDKBackend(BackendBase):
             # 消息映射 phase（tool_use/tool_result → tool_running；assistant 文本/
             # thinking → thinking；system → waiting_provider）回调给 executor 的
             # ProgressTracker 刷 last_event_at/phase。回调异常不得打断消息流。
+            #
+            # [USER-PATCH: ccsdk-a1fix-20260830] G3 已知局限：last_event_at 只在
+            # 收到 SDK 消息时刷新——合法但长时间无消息的工具调用（无流式输出
+            # 的长工具/长思考）会被 StallMonitor 视为静默。进程内无消息间隙的
+            # 心跳信号（本回调刷不了），缓解手段在 monitor 侧（防抖：连续 2 个
+            # 扫描周期且间隔 ≥ recovery_grace_s/2 才 interrupt）；完整工具态/
+            # 心跳豁免属后续项，见 cli_agents/README.md。
             if on_event is not None:
                 try:
                     on_event({"phase": self._phase_of_message(msg)})
@@ -613,10 +620,29 @@ class ClaudeSDKBackend(BackendBase):
                         "ClaudeSDKBackend: model 错误 (%s: %s) → 零重连，直接终态失败",
                         type(exc).__name__, exc,
                     )
+                    # [USER-PATCH: ccsdk-a1fix-20260830] G1：异常路径同样附带
+                    # outcome artifact（failed/model_incompatible）——executor 经
+                    # _extract_outcome 把它写进 tasks.outcome，与 result 形态
+                    # （classify_outcome 规则1）同源同口径；reason 不含限流标记
+                    # → is_rate_limit_failure=False，不进 retry_pending。
+                    model_code = self._model_error_code(exc)
                     return SpawnOutput(
                         run_id=run_id,
                         exit_code=-1,
                         error=f"ClaudeSDKBackend model 错误(零重连): {type(exc).__name__}: {exc}",
+                        artifacts=[{
+                            "type": "outcome",
+                            "outcome": "failed",
+                            "exit_code": 1,
+                            "error_category": "model_incompatible",
+                            "reason": (
+                                f"exception api_error_status={model_code} → "
+                                "model_incompatible 零重连"
+                                if model_code is not None else
+                                "exception 文本命中模型不兼容关键词 → "
+                                "model_incompatible 零重连"
+                            ),
+                        }],
                     )
                 # [USER-PATCH: cc-sdk-selfheal-20260830] R2: 401/auth 类错误（异常形态：
                 # query/receive_response 抛出、message 含 401/403/unauthorized 等）→
@@ -628,6 +654,14 @@ class ClaudeSDKBackend(BackendBase):
                 # 第二次 401 返回 failed 交 failoverd 层处置）。
                 # 必须放在 _is_reconnectable 之前：401 常以 RuntimeError 形态抛出，
                 # 落进 reconnect 分支会被 attempt==0 限制且语义错位（不是连接坏了）。
+                #
+                # [USER-PATCH: ccsdk-a1fix-20260830] G4 决策落档：401/403 定案为
+                # "invalidate → 重建 → 重试一次"（有界单次），不是零重试。理由：
+                # 重建 client 会重读 settings/env（apiKeyHelper），让 failoverd 的
+                # key 轮转在下一次重试即生效；零重试的只有 400 模型不兼容（换 key
+                # 也注定再 400，见上方 _is_model_incompatible_error 分支）。超出
+                # 一次的重试交 failoverd 层（换 key/切 provider），进程内不做无界
+                # 退避——单次 spawn 内对同一坏 key 只多撞一次（防风暴）。
                 if self._is_auth_error(exc):
                     self._invalidate_client()
                     if not auth_retry_used:
@@ -686,6 +720,10 @@ class ClaudeSDKBackend(BackendBase):
             # (401/403) 一致。必须在 _is_empty_success 之前检测：401 假 success 的
             # dict（无正文无动作 num_turns<=1 subtype=success）会被空返回逻辑误吞，
             # 走 3 次空返回重试——根因是凭证不是 session 状态，重试方向错。
+            # [USER-PATCH: ccsdk-a1fix-20260830] G4 决策落档：与异常形态同一定案
+            # ——"invalidate → 重建 → 重试一次"（有界单次，非零重试）：重建时
+            # connect 重读 settings/env（apiKeyHelper），failoverd 已轮换的新 key
+            # 在本次重试即生效；400 模型不兼容才零重试（见 _model_error_status）。
             auth_status = self._auth_error_status(result)
             if auth_status is not None:
                 self._invalidate_client()
@@ -1025,14 +1063,21 @@ class ClaudeSDKBackend(BackendBase):
 
     @staticmethod
     def _model_error_code(exc: BaseException) -> int | None:
-        """结构化状态码提取：异常自带 status_code/status/code（int 或数字 str）。
+        """结构化状态码提取：异常自带 api_error_status/status_code/status/code。
 
         返回第一个命中的状态码；无任何结构化属性 → None（调用方走文本回退）。
+
+        [USER-PATCH: ccsdk-a1fix-20260830] G1：增读 api_error_status 并置于
+        首位——SDK 0.2.144 的 ResultError 把失败 API 调用的 HTTP 状态放在
+        api_error_status 属性（claude_agent_sdk/_errors.py），没有
+        status_code/status/code；只读旧三字段时裸 "API Error: 400"（无模型
+        关键词文本）提取得 None → 误入 reconnect 分支重连。getattr 防御：
+        旧 SDK/其他异常形态无此属性 → 自然跳过，继续读旧字段（兼容旧字段）。
         """
         for obj in (exc, getattr(exc, "response", None)):
             if obj is None:
                 continue
-            for attr in ("status_code", "status", "code"):
+            for attr in ("api_error_status", "status_code", "status", "code"):
                 v = getattr(obj, attr, None)
                 if isinstance(v, bool):
                     continue
