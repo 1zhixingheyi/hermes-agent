@@ -13,6 +13,7 @@ import pytest
 
 from cli_agents.progress import (
     PHASE_BACKOFF,
+    PHASE_STALLED_RECOVERING,
     PHASE_STALLED_SUSPECTED,
     PHASE_WAITING_PROVIDER,
     StallMonitor,
@@ -251,11 +252,30 @@ def test_active_task_not_stalled(repo):
 
 
 def test_auto_cancel_branch_calls_cancel_fn(repo):
-    """B4: auto_cancel 显式开启（P3 灰度语义）→ stalled 时调取消钩子。"""
+    """B4 + [USER-PATCH: cc-backend-followup-20260830] 需求B：auto_cancel 显式
+    开启 → 两阶段恢复——首次 stall（700s 静默 > 阈值 600s）只标 stalled_
+    suspected 不调钩子；经独立宽限窗（默认 300s）后仍静默（1000s+）才调
+    cancel_fn，且 phase 落 stalled_recovering、事件 stall_recovery_triggered
+    落库。旧"一阶段立即取消"语义已废弃（误杀长工具任务，施工单禁止）。"""
     alerts, cancels = [], []
     _insert_running(repo, run_id="cc-x-9",
                     last_event_at=fmt_ts(utc_now() - timedelta(seconds=700)))
     m = _monitor(repo, alerts, cancels, auto_cancel=True)
+    m.scan_once()  # 阶段一：只标记 + 告警
+    assert cancels == []
+    assert repo.get("cc-x-9").phase == PHASE_STALLED_SUSPECTED
+
+    repo.update_progress("cc-x-9",
+                         last_event_at=fmt_ts(utc_now() - timedelta(seconds=1000)))
+    m.scan_once()  # 静默 1000s >= 600+300 → 阶段二触发
+    assert cancels == ["cc-x-9"]
+    assert repo.get("cc-x-9").phase == PHASE_STALLED_RECOVERING
+    evts = repo.list_events(run_id="cc-x-9", event_type="stall_recovery_triggered")
+    assert len(evts) == 1
+
+    # 每 run 至多一次：再扫描（静默更久）不重复调钩子
+    repo.update_progress("cc-x-9",
+                         last_event_at=fmt_ts(utc_now() - timedelta(seconds=2000)))
     m.scan_once()
     assert cancels == ["cc-x-9"]
 
