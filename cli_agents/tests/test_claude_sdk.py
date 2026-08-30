@@ -673,7 +673,9 @@ def test_spawn_empty_success_after_retry_still_fails():
         result = b.spawn("做点事", timeout=10)
     assert result.exit_code == -1
     assert "3 次重试后仍空返回" in (result.error or "")
-    assert mock_inv.call_count == 3  # 3 次 invalidate（每次空返回都重建 client）
+    # [USER-PATCH: cc-sdk-selfheal-20260830] R3: 3→4——3 次重试各 invalidate
+    # + 耗尽出口补的 1 次（空壳响应说明 client 状态不可信，返回 failed 前失效）。
+    assert mock_inv.call_count == 4
 
 
 def test_spawn_empty_success_retry_reconnect_failure_returns_error():
@@ -898,3 +900,274 @@ def test_spawn_without_on_event_forwards_no_kwarg():
         result = b.spawn("兼容检查", timeout=10)
     assert result.exit_code == 0
     assert seen["args"] == ("兼容检查", None)
+
+
+# ── [USER-PATCH: cc-sdk-selfheal-20260830] R1/R2/R3：进程内自愈（假异常注入，无真实 API）──
+
+_GOOD_RESULT = {
+    "result_text": "ok", "session_id": "s1", "usage": {},
+    "cost": 0.0, "num_turns": 2, "actions": ["读 /tmp/x"],
+    "is_error": False, "subtype": "success", "errors": [],
+    "api_error_status": None, "stop_reason": None,
+}
+
+
+def _fake_success(api_error_status=None):
+    """构造一次 query 的假返回（假 success 形态可带 api_error_status）。"""
+    return {
+        "result_text": "", "session_id": "s1", "usage": {},
+        "cost": 0.0, "num_turns": 1, "actions": [],
+        "is_error": False, "subtype": "success", "errors": [],
+        "api_error_status": api_error_status, "stop_reason": None,
+    }
+
+
+def _seq_query(values):
+    """按序列驱动 _async_query：BaseException → 抛出，dict → 返回。"""
+    it = iter(values)
+
+    async def _call(task, sid, **kw):
+        v = next(it)
+        if isinstance(v, BaseException):
+            raise v
+        return v
+
+    return _call
+
+
+# ── R1: 429 重试耗尽后 invalidate ──
+
+def test_spawn_429_exhausted_invalidates_client(monkeypatch):
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R1: 429 ×3 耗尽 → 先 invalidate 再返回 failed。
+
+    单 key 时代旧注释「429 不需要 invalidate」；双 key 时代常驻 client 持旧凭证，
+    耗尽返回前必须失效，RetryProbeScheduler 延迟重派的新 spawn 才会重建 client
+    读轮换后的新 key。退避参数不变（30/60/90s，此处 monkeypatch 假睡）。"""
+    b = ClaudeSDKBackend()
+    monkeypatch.setattr(b, "_rate_limit_sleep", lambda attempt: None)  # 不真睡
+
+    boom = _seq_query([RuntimeError("HTTP 429 too many requests")] * 4)
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=boom) as mock_q:
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert "429" in (out.error or "")
+    assert mock_q.call_count == 4  # 首次 + 3 次退避重试（阈值未改）
+    mock_inv.assert_called_once()  # 耗尽出口 invalidate（退避重试期间不 invalidate）
+    assert b._429_retry_count == 0  # 耗尽后计数归零（既有行为保持）
+
+
+def test_spawn_429_retry_in_progress_does_not_invalidate(monkeypatch):
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R1 边界：429 未耗尽期间仍不 invalidate
+    （连接活着，同 key 退避重试语义不变——只有耗尽出口新增 invalidate）。"""
+    b = ClaudeSDKBackend()
+    monkeypatch.setattr(b, "_rate_limit_sleep", lambda attempt: None)
+
+    seq = _seq_query([
+        RuntimeError("HTTP 429 too many requests"),  # attempt 0: 429 退避
+        RuntimeError("HTTP 429 too many requests"),  # attempt 1: 429 退避
+        RuntimeError("HTTP 429 too many requests"),  # attempt 2: 429 退避
+        RuntimeError("HTTP 429 too many requests"),  # attempt 3: 耗尽
+    ])
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq):
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    mock_inv.assert_called_once()  # 只有耗尽那一次；3 次退避期间零 invalidate
+
+
+# ── R2: 401/auth 类错误（异常形态）──
+
+def test_spawn_auth_error_exception_retries_once_then_success():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2: query 抛 401 → invalidate +
+    进程内立即重试一次（新 client 读新 key）→ 成功返回。
+
+    断言 _ensure_client 被调 2 次（spawn 头部 + auth 重连），证明重试走了
+    invalidate→重建→新 attempt 的完整链路。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([
+        RuntimeError("HTTP 401 Unauthorized"),  # 旧 key 凭证失效
+        dict(_GOOD_RESULT),                    # 新 key 成功
+    ])
+    with patch.object(b, "_ensure_client") as mock_ensure, \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq) as mock_q:
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == 0
+    assert out.stdout == "ok"
+    assert mock_q.call_count == 2       # 恰好重试一次
+    assert mock_ensure.call_count == 2  # spawn 头部 + auth 重连重建
+    mock_inv.assert_called_once()
+
+
+def test_spawn_auth_error_exception_exhausted_returns_failed():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2: 恒 401 → 重试恰一次后返回
+    failed（failoverd 层处理），不退避不无限重试。error 文本含 401 供上层
+    归类（executor RetryPolicy 对非限流标记保持 failed 终态，不翻 retry_pending）。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([RuntimeError("HTTP 401 Unauthorized")] * 5)
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq) as mock_q:
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert "401" in (out.error or "") and "auth" in (out.error or "")
+    assert mock_q.call_count == 2   # 首次 + 立即重试 1 次，封顶
+    assert mock_inv.call_count == 2  # 每次 401 都 invalidate（含最终失败出口）
+
+
+def test_spawn_auth_403_exception_same_path():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2 口径: 403/forbidden 与 401 同路径
+    （与 outcome.py _AUTH_FAILURE_STATUSES={401,403} 一致）。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([RuntimeError("HTTP 403 Forbidden"), dict(_GOOD_RESULT)])
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq):
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == 0
+    mock_inv.assert_called_once()
+
+
+def test_spawn_auth_error_beats_reconnect_branch():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2 顺序保障：401 以 RuntimeError
+    形态抛出时必须走 auth 分支而非 _is_reconnectable（RuntimeError 也匹配
+    reconnectable，若被截走会受 attempt==0 限制且语义错位）。
+
+    两次 401 都被 auth 分支消费（第 2 次返回 failed），证明没有掉进
+    reconnect/兜底分支（它们的 error 文案不同）。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([RuntimeError("HTTP 401 Unauthorized")] * 3)
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client"), \
+         patch.object(b, "_async_query", side_effect=seq) as mock_q:
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert "auth 错误" in (out.error or "")  # auth 分支的文案，非 reconnect/兜底
+    assert mock_q.call_count == 2
+
+
+# ── R2: 401/auth 类错误（result 形态：api_error_status 假 success）──
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_spawn_auth_status_in_result_retries_once_then_success(status):
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2: ResultMessage 带
+    api_error_status=401/403 的假 success → invalidate + 立即重试一次 → 成功。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([
+        _fake_success(api_error_status=status),
+        dict(_GOOD_RESULT),
+    ])
+    with patch.object(b, "_ensure_client") as mock_ensure, \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq) as mock_q:
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == 0
+    assert mock_q.call_count == 2
+    assert mock_ensure.call_count == 2
+    mock_inv.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_spawn_auth_status_in_result_exhausted_returns_failed(status):
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2: 恒 api_error_status=401/403 →
+    重试一次后返回 failed，error 含状态码；不再落进空返回 3 次重试
+    （此前 401 假 success 会被 _is_empty_success 误吞）。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([_fake_success(api_error_status=status)] * 5)
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq) as mock_q:
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert str(status) in (out.error or "")
+    assert mock_q.call_count == 2  # 恰一次重试（不是空返回路径的 4 次）
+    assert mock_inv.call_count == 2
+
+
+# ── R2: 识别函数单元口径 ──
+
+def test_is_auth_error_markers():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2 单元口径：auth 标记命中/不误伤。"""
+    f = ClaudeSDKBackend._is_auth_error
+    assert f(RuntimeError("HTTP 401 Unauthorized"))
+    assert f(RuntimeError("HTTP 403 Forbidden"))
+    assert f(RuntimeError("invalid api key provided"))
+    assert f(RuntimeError("authentication failed"))
+    assert not f(RuntimeError("HTTP 429 too many requests"))  # 限流不是 auth
+    assert not f(ValueError("bad argument"))
+    assert not f(RuntimeError("connection reset by peer"))
+
+
+def test_auth_error_status_only_401_403():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R2 单元口径：result 形态只认
+    api_error_status ∈ {401,403}（与 classify_outcome 规则1同源）。"""
+    f = ClaudeSDKBackend._auth_error_status
+    assert f(_fake_success(api_error_status=401)) == 401
+    assert f(_fake_success(api_error_status=403)) == 403
+    assert f(_fake_success(api_error_status=400)) is None   # 400=模型不兼容，非 auth
+    assert f(_fake_success(api_error_status=None)) is None
+    assert f(_fake_success(api_error_status=200)) is None
+
+
+# ── R3: 失败出口统一 invalidate 审查 ──
+
+def test_spawn_empty_success_exhausted_invalidates_client():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R3: 空返回 3 次耗尽的假成功出口
+    必须 invalidate（此前是 attempt 循环唯一漏 invalidate 的失败出口——空壳响应
+    说明 client 状态不可信）。
+
+    attempt 0/1/2 各 invalidate+重连，attempt 3 空返回 → 耗尽出口再 invalidate
+    后返回 failed：共 4 次。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([_fake_success()] * 4)
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq) as mock_q:
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert "空返回" in (out.error or "")
+    assert mock_q.call_count == 4
+    assert mock_inv.call_count == 4  # 3 次重试各 1 次 + 耗尽出口 1 次
+
+
+def test_spawn_non_reconnectable_error_invalidates_client():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R3 审查: 兜底异常出口 invalidate
+    （既有行为，此处显式断言封住回归）。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([ValueError("bad")])
+    with patch.object(b, "_ensure_client"), \
+         patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq):
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert "query 失败" in (out.error or "")
+    mock_inv.assert_called_once()
+
+
+def test_spawn_auth_reconnect_failure_returns_error():
+    """[USER-PATCH: cc-sdk-selfheal-20260830] R3 审查: auth 分支重建 client 失败
+    的出口——client 已在分支头 invalidate，返回明确错误，不抛异常。"""
+    b = ClaudeSDKBackend()
+    seq = _seq_query([RuntimeError("HTTP 401 Unauthorized")])
+    with patch.object(b, "_invalidate_client") as mock_inv, \
+         patch.object(b, "_async_query", side_effect=seq), \
+         patch.object(b, "_ensure_client",
+                      side_effect=[None, ConnectionError("cannot reconnect")]):
+        out = b.spawn("t", timeout=5)
+
+    assert out.exit_code == -1
+    assert "auth 重连失败" in (out.error or "")
+    mock_inv.assert_called_once()  # 失败出口前已 invalidate

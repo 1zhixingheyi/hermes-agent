@@ -534,6 +534,11 @@ class ClaudeSDKBackend(BackendBase):
 
         # [USER-PATCH: cc-bg-empty-retry-20260709] range 扩展到 7：原 6 次（连接重试+429）+ 空返回 3 次
         result = None
+        # [USER-PATCH: cc-sdk-selfheal-20260830] R2: 401/auth 类错误的进程内立即重试标记。
+        # 局部变量（非实例级）：每次 spawn（含 RetryProbeScheduler/RedispatchGate 重派
+        # 触发的新 spawn）各有一轮 auth 立即重试机会——重派粒度即配额粒度，不在
+        # 单次 spawn 内对同一坏 key 反复撞 401（防风暴），也不跨 spawn 记仇。
+        auth_retry_used = False
         for attempt in range(7):
             try:
                 runner_timeout = timeout + 10 if timeout is not None else None
@@ -584,11 +589,55 @@ class ClaudeSDKBackend(BackendBase):
                             self._RATE_LIMIT_MAX_RETRIES,
                         )
                         self._429_retry_count = 0  # reset
+                        # [USER-PATCH: cc-sdk-selfheal-20260830] R1: 429 耗尽后必须
+                        # invalidate——旧注释「429 不需要 invalidate」是单 key 时代假设。
+                        # 双 key 时代：failoverd 轮换 key 后，RetryProbeScheduler 延迟
+                        # 重派走新 spawn；若常驻 client 不失效，_ensure_client 直接复用
+                        # 旧 client（key 在 connect 时已烧进 CC 子进程），重派仍撞旧 key
+                        # 的 429。失效后新 spawn 重建 client 才能读到轮换后的新 key。
+                        self._invalidate_client()
                         return SpawnOutput(
                             run_id=run_id,
                             exit_code=-1,
                             error=f"ClaudeSDKBackend 429 rate limit: 重试 {self._RATE_LIMIT_MAX_RETRIES} 次后仍被限流",
                         )
+                # [USER-PATCH: cc-sdk-selfheal-20260830] R2: 401/auth 类错误（异常形态：
+                # query/receive_response 抛出、message 含 401/403/unauthorized 等）→
+                # 无条件 invalidate（client 在 connect 时把旧 key 烧进 CC 子进程，凭证
+                # 已失效即 client 状态不可信），随后进程内立即重试恰好一次——重建
+                # client 走新 attempt，connect 时经 apiKeyHelper 读 failoverd 轮换后的
+                # 新 key。不退避：401 不是瞬态限流，等再久旧 key 也不会变好；能否
+                # 恢复只取决于 failoverd 是否已换 key（已换→本次重试即恢复，未换→
+                # 第二次 401 返回 failed 交 failoverd 层处置）。
+                # 必须放在 _is_reconnectable 之前：401 常以 RuntimeError 形态抛出，
+                # 落进 reconnect 分支会被 attempt==0 限制且语义错位（不是连接坏了）。
+                if self._is_auth_error(exc):
+                    self._invalidate_client()
+                    if not auth_retry_used:
+                        auth_retry_used = True
+                        logger.warning(
+                            "ClaudeSDKBackend: auth 错误 (%s: %s) → invalidate + 换 key 立即重试 1 次",
+                            type(exc).__name__, exc,
+                        )
+                        try:
+                            self._ensure_client(session_id, workdir=workdir)
+                        except Exception as conn_exc:  # noqa: BLE001
+                            return SpawnOutput(
+                                run_id=run_id,
+                                exit_code=-1,
+                                error=f"ClaudeSDKBackend auth 重连失败: {type(conn_exc).__name__}: {conn_exc}",
+                            )
+                        continue  # 新 client 新 attempt，读新 key
+                    logger.error(
+                        "ClaudeSDKBackend: auth 错误进程内重试 1 次后仍失败 (%s: %s)，"
+                        "返回 failed 交 failoverd 层处理（换 key/切 provider）",
+                        type(exc).__name__, exc,
+                    )
+                    return SpawnOutput(
+                        run_id=run_id,
+                        exit_code=-1,
+                        error=f"ClaudeSDKBackend auth 错误: 进程内重试 1 次后仍 {type(exc).__name__}: {exc}",
+                    )
                 if attempt == 0 and self._is_reconnectable(exc):
                     logger.warning(
                         "ClaudeSDKBackend query failed (%s: %s), reconnect+retry",
@@ -611,6 +660,43 @@ class ClaudeSDKBackend(BackendBase):
                     run_id=run_id,
                     exit_code=-1,
                     error=f"ClaudeSDKBackend query 失败: {type(exc).__name__}: {exc}",
+                )
+
+            # [USER-PATCH: cc-sdk-selfheal-20260830] R2: auth 失败的 result 形态——
+            # ResultMessage 带 api_error_status=401/403（生产实测 7 条 401 假 success：
+            # subtype=success 但 api_error_status=401）。与异常形态同一套处置
+            # （invalidate + 立即重试一次），口径与 outcome.py _AUTH_FAILURE_STATUSES
+            # (401/403) 一致。必须在 _is_empty_success 之前检测：401 假 success 的
+            # dict（无正文无动作 num_turns<=1 subtype=success）会被空返回逻辑误吞，
+            # 走 3 次空返回重试——根因是凭证不是 session 状态，重试方向错。
+            auth_status = self._auth_error_status(result)
+            if auth_status is not None:
+                self._invalidate_client()
+                if not auth_retry_used:
+                    auth_retry_used = True
+                    logger.warning(
+                        "ClaudeSDKBackend: result 带 api_error_status=%s（假 success 形态）"
+                        "→ invalidate + 换 key 立即重试 1 次",
+                        auth_status,
+                    )
+                    try:
+                        self._ensure_client(session_id, workdir=workdir)
+                    except Exception as conn_exc:  # noqa: BLE001
+                        return SpawnOutput(
+                            run_id=run_id,
+                            exit_code=-1,
+                            error=f"ClaudeSDKBackend auth 重连失败: {type(conn_exc).__name__}: {conn_exc}",
+                        )
+                    continue
+                logger.error(
+                    "ClaudeSDKBackend: api_error_status=%s 进程内重试 1 次后仍失败，"
+                    "返回 failed 交 failoverd 层处理",
+                    auth_status,
+                )
+                return SpawnOutput(
+                    run_id=run_id,
+                    exit_code=-1,
+                    error=f"ClaudeSDKBackend auth 错误: api_error_status={auth_status}，进程内重试 1 次后仍失败",
                 )
 
             # [USER-PATCH: cc-sdk-empty-success-retry-20260707] Bug B: 秒级空返回 →
@@ -645,6 +731,12 @@ class ClaudeSDKBackend(BackendBase):
                     "ClaudeSDKBackend: 3 次重试后仍空返回 (num_turns=%s, subtype=%s)，判定为假成功",
                     result.get("num_turns"), result.get("subtype"),
                 )
+                # [USER-PATCH: cc-sdk-selfheal-20260830] R3: 空返回耗尽出口补
+                # invalidate——最后一次空壳响应说明当前 client 状态不可信（空返回
+                # 根因之一即 session 状态错位），返回 failed 前失效，避免下个
+                # spawn 复用脏 client。此前这是 attempt 循环唯一漏 invalidate 的
+                # 失败出口。
+                self._invalidate_client()
                 return SpawnOutput(
                     run_id=run_id,
                     exit_code=-1,
@@ -829,6 +921,33 @@ class ClaudeSDKBackend(BackendBase):
         """
         msg = str(exc).lower()
         return any(kw in msg for kw in ("429", "usage_limit", "rate limit", "rate_limit", "too many requests"))
+
+    # [USER-PATCH: cc-sdk-selfheal-20260830] R2: auth 失败特征（异常形态）。
+    # 状态码口径与 outcome.py _AUTH_FAILURE_STATUSES={401,403} 一致：
+    # 401=凭证无效/过期（换 key 可救），403=forbidden/权限封禁（换 key 可能可救）。
+    # 文本匹配与 _is_rate_limit_error 同等粒度（SDK 各层包装只保 message）；
+    # 误伤后果有界——至多多一次 invalidate+重试（auth_retry_used 封顶）。
+    _AUTH_ERROR_MARKERS = (
+        "401", "403", "unauthorized", "forbidden",
+        "invalid api key", "invalid_api_key", "authenticat",
+    )
+
+    @staticmethod
+    def _is_auth_error(exc: BaseException) -> bool:
+        """检测异常是否为 401/403 auth 类错误（凭证失效，换 key 可恢复）。"""
+        msg = str(exc).lower()
+        return any(kw in msg for kw in ClaudeSDKBackend._AUTH_ERROR_MARKERS)
+
+    @staticmethod
+    def _auth_error_status(result: dict[str, Any]) -> int | None:
+        """[USER-PATCH: cc-sdk-selfheal-20260830] R2: 检测 result 是否带 auth 失败状态。
+
+        只认 ResultMessage.api_error_status（与 classify_outcome 规则1同源同口径：
+        api_error_status 优先于 subtype）——401 假 success（subtype=success +
+        api_error_status=401）只有这个字段能识别。返回 401/403 状态码，否则 None。
+        """
+        status = result.get("api_error_status")
+        return status if status in (401, 403) else None
 
     def _rate_limit_sleep(self, attempt: int) -> None:
         """429 冷却：第 1 次 30s，第 2 次 60s，第 3 次 90s（线性退避）。"""
