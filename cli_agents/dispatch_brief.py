@@ -14,9 +14,16 @@ fail-closed 原则：文件缺失/不可读、frontmatter 不可解析、content
 final_verifier 非 hermes、缺停止条件、缺 scope/验收证据、普通建议被设为
 release-blocking——一律拒绝执行，错误信息必须可让 Hermes 修任务书。
 
-唯一的 fail-open 点（与 cc_agent_tool P8 语义对齐并留痕）：requirement_index.json
-不可读时 requirement_refs 存在性校验降级放行（跨系统文件依赖不阻塞派发），
-warning 留痕；索引可读而 ID 不存在时仍拒绝。
+[USER-PATCH: backend-dispatch-brief-20260831-r2] Codex 复审 NO-GO 定向修复：
+- RB-01：派发调用四要素（绝对路径 + role + phase + expected_sha256）在 validator
+  /CLI/Codex 包装/CC handler 四层全部必填非空——空串同样拒绝，缺项不得经
+  None 跳过交叉核对。
+- RB-02：content_sha256 剔除范围收敛为"frontmatter 内唯一一条声明行"，
+  正文任何改动（含正文里形如 content_sha256: 的文本）必然改变实算值；
+  frontmatter 内 0 条或 2+ 条声明一律拒绝。
+- RB-03：S/N/D/R refs 格式 + 权威存在性全部校验且 fail-closed——vault 目录
+  或 requirement 索引缺失/不可读即拒绝，不再 warning 后放行（派发是治理
+  入口，与 cc_agent_tool P8 运行时路径的降级语义不同层）。
 """
 
 from __future__ import annotations
@@ -54,12 +61,29 @@ ADVISORY_CLASSES = ("advisory", "style", "naming", "preference")
 # 派发单必填的上游 refs（只引用，不复制正文）。source_refs 可选。
 REQUIRED_UPSTREAM_REFS = ("need_refs", "decision_refs", "requirement_refs", "task_ref")
 
-# content_sha256 的规范口径：整个文件文本，剔除以 content_sha256: 开头的整行
-# （含行尾换行；frontmatter 内自引用字段不参与 hash）。CC/Codex/校验器按同一
-# 口径复算——写盘时先留空该行、按最终文本实算回填，两侧必然一致。
-_SHA_LINE_RE = re.compile(r"^[ \t]*content_sha256:[^\n]*\n?", re.MULTILINE)
+# content_sha256 的规范口径（RB-02 修复后）：整个文件文本，剔除 YAML frontmatter
+# 内"唯一一条" content_sha256 声明行后的 sha256。正文中的任何文本——包括形如
+# content_sha256: xxx 的行——都参与 hash，正文改动必然改变实算值。frontmatter
+# 内 0 条或 2+ 条声明一律拒绝（口径必须能无歧义地剔除该行）。
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+_FM_HASH_LINE_RE = re.compile(r"^[ \t]*content_sha256:[^\n]*\n?", re.MULTILINE)
 _TASK_REF_RE = re.compile(r"^([A-Za-z0-9._-]+):([0-9]+)$")
 _ROLE_RE = re.compile(r"^(cc|codex):(implementer|reviewer)$")
+
+# 追溯链 ID 统一格式：<前缀字母>-<YYYYMMDD>-<三位序号>（S/N/D 走 vault，
+# R 走 requirement_index，前缀字母与所在字段必须匹配）。
+_TRACE_REF_RE = re.compile(r"^([A-Z])-(\d{8})-(\d{3})$")
+
+# vault 权威记录（与 task-system MCP 同源）：S/N/D 存在性按对应目录下 *.md 的
+# frontmatter 字段（source_id/need_id/decision_id）核验——决策记录常用中文
+# 描述性文件名，不能按文件名找 ID。
+_VAULT_ROOT_ENV = "HERMES_VAULT_ROOT"
+_DEFAULT_VAULT_ROOT = Path("/home/liuyan/agent/vault")
+_VAULT_REF_KINDS: dict[str, tuple[str, str, str]] = {
+    "source_refs": ("wiki/sources", "source_id", "S"),
+    "need_refs": ("wiki/needs", "need_id", "N"),
+    "decision_refs": ("wiki/decisions", "decision_id", "D"),
+}
 
 # 生产默认路径（可用参数或环境变量覆盖——测试与 worktree 场景用真实文件注入，
 # 不用 Mock 冒充文件系统）。env 覆盖同时服务 cc_agent_tool 门禁路径：handler
@@ -98,8 +122,35 @@ class BriefValidationResult:
 
 
 def compute_brief_sha256(text: str) -> str:
-    """按契约口径计算派发单内容 hash：剔除 content_sha256 行后的全文 sha256。"""
-    normalized = _SHA_LINE_RE.sub("", text)
+    """按契约口径计算派发单内容 hash（RB-02 修复后的口径）。
+
+    剔除范围是且只是 YAML frontmatter 内唯一一条 content_sha256 声明行；
+    正文任何改动（含正文里形如 content_sha256: 的文本）都会改变实算值。
+
+    Raises:
+        BriefError: 无 frontmatter，或 frontmatter 内声明为 0 条 / 2+ 条
+            （无法无歧义定位"被剔除的那一行"，fail-closed 拒绝计算）。
+    """
+    m = _FRONTMATTER_RE.match(text)
+    if not m:
+        raise BriefError(
+            "content_sha256 口径要求派发单以 YAML frontmatter（--- 包裹）开头——"
+            "无 frontmatter 无法定位唯一声明行，拒绝计算"
+        )
+    fm_text = m.group(1)
+    hits = list(_FM_HASH_LINE_RE.finditer(fm_text))
+    if not hits:
+        raise BriefError(
+            "frontmatter 内没有 content_sha256 声明（0 条）——按模板回填唯一一条："
+            "先写占位值，按剔除该行后的全文实算再回填（值加引号防 YAML 吃成整数）"
+        )
+    if len(hits) > 1:
+        raise BriefError(
+            f"frontmatter 内有 {len(hits)} 条 content_sha256 声明——只允许唯一一条，"
+            "删除多余声明（剔除口径必须无歧义）"
+        )
+    kept = [ln for ln in fm_text.split("\n") if not _FM_HASH_LINE_RE.match(ln)]
+    normalized = text[: m.start(1)] + "\n".join(kept) + text[m.end(1):]
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -140,7 +191,7 @@ def parse_brief(path: str | Path) -> tuple[dict[str, Any], str]:
             "检查权限/编码；读取失败一律拒绝执行"
         ) from exc
 
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?", text, re.DOTALL)
+    m = _FRONTMATTER_RE.match(text)
     if not m:
         raise BriefError(
             f"派发单缺少 YAML frontmatter（--- 包裹的元数据块）: {p}——"
@@ -246,13 +297,21 @@ def _validate_requirement_refs(
     *,
     requirement_index_path: Path | None = None,
 ) -> None:
-    """requirement_refs 必须真实存在于 requirement_index.json。
+    """requirement_refs：R 格式 + requirement_index.json 权威存在性，fail-closed。
 
-    索引不可读→warning + 放行（与 cc_agent_tool P8 语义一致，跨系统依赖不阻塞）；
-    索引可读而 ID 缺失→拒绝（治理声明必须真实）。
+    [USER-PATCH: backend-dispatch-brief-20260831-r2] RB-03：索引缺失/不可读改为
+    拒绝（原 fail-open 放行被复审判定为治理旁路）。派发是治理入口，追溯声明
+    必须可核验；cc_agent_tool P8 的运行时降级语义不受本改动影响（不同层）。
     """
     import os
 
+    for ref in refs:
+        m = _TRACE_REF_RE.match(ref)
+        if not m or m.group(1) != "R":
+            result.error(
+                f"upstream.requirement_refs 格式非法: {ref!r}"
+                "——应为 'R-YYYYMMDD-NNN'（如 R-20260831-001）"
+            )
     path = requirement_index_path or Path(
         os.environ.get(_REQUIREMENT_INDEX_ENV, _DEFAULT_REQUIREMENT_INDEX)
     )
@@ -264,17 +323,92 @@ def _validate_requirement_refs(
             if isinstance(r, dict)
         }
     except (OSError, json.JSONDecodeError, AttributeError) as exc:
-        result.warnings.append(
-            f"requirement_index.json 不可读({path}, {type(exc).__name__})，"
-            "requirement_refs 存在性校验降级放行（fail-open 留痕）"
+        result.error(
+            f"requirement_index.json 不可读({path}, {type(exc).__name__})——"
+            "requirement_refs 存在性无法核验，fail-closed 拒绝"
+            "（检查 HERMES_REQUIREMENT_INDEX 指向的权威索引）"
         )
         return
     missing = [r for r in refs if r not in known]
     if missing:
         result.error(
             f"upstream.requirement_refs 不存在于 requirement_index.json: {missing}"
-            "——先创建规约再派发"
+            "——先创建规约再派发（派发单不得凭空引用）"
         )
+
+
+def _vault_record_exists(dir_path: Path, id_field: str, ref_id: str) -> bool:
+    """vault 目录的 *.md frontmatter 中按 <id_field> 字段精确匹配 ref_id。
+
+    文件名不可靠（决策记录常用中文描述性文件名，ID 只在 frontmatter 声明），
+    以 source_id/need_id/decision_id 字段为准。先做原文包含预筛、再解析
+    frontmatter 精确比对，避免全量逐文件 YAML 解析。读不动的文件跳过
+    （存在性以能读到的权威记录为准）。
+    """
+    import yaml
+
+    try:
+        files = sorted(dir_path.glob("*.md"))
+    except OSError:
+        return False
+    for md in files:
+        try:
+            text = md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if ref_id not in text:
+            continue
+        m = _FRONTMATTER_RE.match(text)
+        if not m:
+            continue
+        try:
+            data = yaml.safe_load(m.group(1))
+        except yaml.YAMLError:
+            continue
+        if isinstance(data, dict) and str(data.get(id_field) or "").strip() == ref_id:
+            return True
+    return False
+
+
+def _validate_vault_refs(
+    kind: str,
+    refs: list[str],
+    result: BriefValidationResult,
+    *,
+    vault_root: str | Path | None = None,
+) -> None:
+    """S/N/D refs：格式 + vault 权威记录存在性，全部 fail-closed（RB-03）。
+
+    目录缺失/不可读 → 拒绝（无法核验存在性时不允许放行）；ID 格式非法或
+    vault 中无对应 frontmatter 记录 → 拒绝（不得凭空伪造上游追溯关系）。
+    """
+    import os
+
+    subdir, id_field, prefix = _VAULT_REF_KINDS[kind]
+    root = Path(vault_root) if vault_root else Path(
+        os.environ.get(_VAULT_ROOT_ENV, str(_DEFAULT_VAULT_ROOT))
+    )
+    dir_path = root / subdir
+    if not dir_path.is_dir():
+        result.error(
+            f"upstream.{kind} 存在性无法校验：vault 目录不可用 {dir_path}"
+            "（fail-closed 拒绝）——检查 HERMES_VAULT_ROOT 指向的追溯链 vault"
+        )
+        return
+    for ref in refs:
+        m = _TRACE_REF_RE.match(ref)
+        if not m or m.group(1) != prefix:
+            result.error(
+                f"upstream.{kind} 格式非法: {ref!r}——应为 "
+                f"'{prefix}-YYYYMMDD-NNN'（如 {prefix}-20260831-001）"
+            )
+            continue
+        if not _vault_record_exists(dir_path, id_field, ref):
+            result.error(
+                f"upstream.{kind} {ref!r} 在 vault {dir_path} 中不存在"
+                f"（按 frontmatter 的 {id_field} 字段核验）——先在追溯链建该记录"
+                "再派发，不得凭空引用"
+            )
 
 
 def _validate_role_consistency(
@@ -369,20 +503,58 @@ def validate_dispatch_brief(
     expected_sha256: str | None = None,
     project_registry_path: str | Path | None = None,
     requirement_index_path: str | Path | None = None,
+    vault_root: str | Path | None = None,
 ) -> BriefValidationResult:
     """派发前硬门禁（fail-closed）。CC 派发入口与 Codex 包装脚本共用本函数。
 
+    [USER-PATCH: backend-dispatch-brief-20260831-r2] RB-01：四要素（绝对路径 +
+    role + phase + expected_sha256）必填非空——任何一项缺失/空串直接拒绝，
+    交叉核对不得因 None 而跳过。
+
     Args:
-        brief_path: 派发单绝对路径。
+        brief_path: 派发单绝对路径（空串/相对路径拒绝）。
         role: 调用方本轮角色，格式 '<backend>:<duty>'（如 'cc:implementer'、
-            'codex:reviewer'）。用于和派发单的角色分配交叉核对，防派错人。
-        phase: 调用方本轮阶段（如 build/review/fix），必须在派发单 allowed_phases 内。
-        expected_sha256: 调用方持有的内容 hash；与派发单实算值不一致即拒绝
+            'codex:reviewer'）。必填；与派发单的角色分配交叉核对，防派错人。
+        phase: 调用方本轮阶段（如 build/review/fix）。必填；必须在派发单
+            allowed_phases 内。
+        expected_sha256: 调用方持有的内容 hash。必填；与派发单实算值不一致即拒绝
             （派发单被改动/版本错位时立即停止）。
-        project_registry_path / requirement_index_path: 路径注入（测试与
-            worktree 用真实文件，不用 Mock）。缺省用生产路径。
+        project_registry_path / requirement_index_path / vault_root: 路径注入
+            （测试与 worktree 用真实文件，不用 Mock）。缺省用生产路径。
     """
     result = BriefValidationResult()
+
+    # ── 0. 四要素完整性（RB-01：缺项/空串拒绝，不得经 None 跳过后续核对） ──
+    raw_path = "" if brief_path is None else str(brief_path).strip()
+    if not raw_path:
+        result.error(
+            "dispatch_brief 缺失/为空——派发调用四要素（绝对路径+角色+阶段+hash）"
+            "缺一不可；不走派发单路径就不要传 dispatch_brief 字段"
+        )
+        return result
+    if not Path(raw_path).is_absolute():
+        result.error(
+            f"dispatch_brief 必须是绝对路径: {raw_path!r}——相对路径随 cwd 漂移，"
+            "无法保证 CC/Codex 两侧校验的是同一份文件"
+        )
+    role_s = "" if role is None else str(role).strip()
+    if not role_s:
+        result.error(
+            "dispatch_role 缺失/为空——调用必须声明本轮角色"
+            "（如 cc:implementer / codex:reviewer），四要素缺一不可"
+        )
+    phase_s = "" if phase is None else str(phase).strip()
+    if not phase_s:
+        result.error(
+            "dispatch_phase 缺失/为空——调用必须声明本轮阶段"
+            "（且须在派发单 allowed_phases 内），四要素缺一不可"
+        )
+    expected = "" if expected_sha256 is None else str(expected_sha256).strip().lower()
+    if not expected:
+        result.error(
+            "expected_sha256 缺失/为空——调用必须传内容 hash，四要素缺一不可"
+            "（防止无 hash 调用绕过完整性校验）"
+        )
 
     # ── 1. 读取与解析（缺失/不可读/解析失败 → 拒绝，不静默） ──
     try:
@@ -392,40 +564,40 @@ def validate_dispatch_brief(
         return result
     result.brief = data
 
-    # ── 2. 内容 hash（调用方必须传；不匹配即拒绝） ──
+    # ── 2. 内容 hash（口径：只剔 frontmatter 内唯一声明行；RB-02） ──
     text = Path(brief_path).read_text(encoding="utf-8")
-    actual_sha = compute_brief_sha256(text)
+    try:
+        actual_sha = compute_brief_sha256(text)
+    except BriefError as exc:
+        # frontmatter 内 0 条/2+ 条声明：compute 无法无歧义定位被剔行 → 拒绝
+        result.error(str(exc))
+        actual_sha = None
     result.sha256 = actual_sha
-    raw_declared = data.get("content_sha256")
-    # 注意：全数字 hash 会被 YAML 解析成 int（如 64 个 0 → 0），必须先判 None 再
-    # str()，不能用 `or ""`（会把 int 0 吞成缺失）。
-    declared = str(raw_declared).strip().lower() if raw_declared is not None else ""
-    if not declared:
-        result.error(
-            "content_sha256 缺失——派发单落盘后按口径（剔除 content_sha256 行的全文"
-            " sha256）计算并回填"
-        )
-    elif not re.fullmatch(r"[0-9a-f]{64}", declared):
-        result.error(
-            f"content_sha256 格式非法: {declared!r}——必须是 64 位十六进制"
-            "（YAML 会把全数字串解析成整数，回填时给值加引号）"
-        )
-    elif declared != actual_sha:
-        result.error(
-            f"content_sha256 不匹配: 派发单声明 {declared}，实算 {actual_sha}"
-            "——派发单在声明后被改动/回填错版本，重新计算并同步调用方"
-        )
-    expected = str(expected_sha256).strip().lower() if expected_sha256 is not None else ""
-    if not expected:
-        result.error(
-            "expected_sha256 缺失——调用必须传内容 hash（派发单路径+角色+阶段+hash"
-            " 四要素齐全才放行，防止无 hash 调用绕过完整性校验）"
-        )
-    elif expected != actual_sha:
-        result.error(
-            f"expected_sha256 不匹配: 调用方传 {expected}，"
-            f"派发单实算 {actual_sha}——派发单版本与调用方预期错位，停止执行"
-        )
+    if actual_sha is not None:
+        raw_declared = data.get("content_sha256")
+        # 注意：全数字 hash 会被 YAML 解析成 int（如 64 个 0 → 0），必须先判 None
+        # 再 str()，不能用 `or ""`（会把 int 0 吞成缺失）。
+        declared = str(raw_declared).strip().lower() if raw_declared is not None else ""
+        if not declared:
+            result.error(
+                "content_sha256 缺失——派发单落盘后按口径（剔除 frontmatter 内唯一"
+                " content_sha256 行后的全文 sha256）计算并回填"
+            )
+        elif not re.fullmatch(r"[0-9a-f]{64}", declared):
+            result.error(
+                f"content_sha256 格式非法: {declared!r}——必须是 64 位十六进制"
+                "（YAML 会把全数字串解析成整数，回填时给值加引号）"
+            )
+        elif declared != actual_sha:
+            result.error(
+                f"content_sha256 不匹配: 派发单声明 {declared}，实算 {actual_sha}"
+                "——派发单在声明后被改动/回填错版本，重新计算并同步调用方"
+            )
+        if expected and expected != actual_sha:
+            result.error(
+                f"expected_sha256 不匹配: 调用方传 {expected}，"
+                f"派发单实算 {actual_sha}——派发单版本与调用方预期错位，停止执行"
+            )
 
     # ── 3. 基本字段 ──
     dispatch_id = str(data.get("dispatch_id") or "").strip()
@@ -451,7 +623,7 @@ def validate_dispatch_brief(
             "（CC/Codex 只提供执行结果与证据分级，是否完成由 Hermes 裁决）"
         )
 
-    # ── 5. 上游追溯 refs（只引用不复制；Task 引用必须存在） ──
+    # ── 5. 上游追溯 refs（只引用不复制；RB-03：S/N/D/R/Task 全部核验存在性） ──
     upstream = data.get("upstream") if isinstance(data.get("upstream"), dict) else {}
     if not upstream:
         result.error(
@@ -472,25 +644,28 @@ def validate_dispatch_brief(
         _validate_requirement_refs(
             req_refs, result, requirement_index_path=requirement_index_path
         )
+    # S/N/D：可选字段，但一旦出现必须通过格式 + vault 存在性核验（不得凭空引用）
+    for kind in _VAULT_REF_KINDS:
+        vals = _as_str_list(upstream.get(kind))
+        if vals:
+            _validate_vault_refs(kind, vals, result, vault_root=vault_root)
 
-    # ── 6. 阶段 ──
+    # ── 6. 阶段（RB-01：phase 已在 §0 保证非空，此处无条件核对） ──
     allowed_phases = _as_str_list(data.get("allowed_phases"))
     if not allowed_phases:
         result.error(
             "allowed_phases 缺失——派发单必须声明本轮允许的阶段"
             "（如 [build, review, fix]），未声明即不允许"
         )
-    if phase is not None:
-        phase = str(phase).strip()
-        if allowed_phases and phase not in allowed_phases:
-            result.error(
-                f"phase={phase!r} 不在派发单 allowed_phases={allowed_phases} 内"
-                "——修正派发阶段或更新派发单"
-            )
+    if phase_s and allowed_phases and phase_s not in allowed_phases:
+        result.error(
+            f"phase={phase_s!r} 不在派发单 allowed_phases={allowed_phases} 内"
+            "——修正派发阶段或更新派发单"
+        )
 
-    # ── 7. 调用方角色交叉核对 ──
-    if role is not None:
-        m = _ROLE_RE.match(str(role).strip())
+    # ── 7. 调用方角色交叉核对（RB-01：role 已在 §0 保证非空，无条件核对） ──
+    if role_s:
+        m = _ROLE_RE.match(role_s)
         if not m:
             result.error(
                 f"role 格式非法: {role!r}——应为 '<backend>:<duty>'，如 "
@@ -584,9 +759,22 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("brief", help="派发单绝对路径")
-    parser.add_argument("--role", help="调用方本轮角色，如 cc:implementer / codex:reviewer")
-    parser.add_argument("--phase", help="调用方本轮阶段，如 build / review / fix")
-    parser.add_argument("--expected-sha256", dest="expected_sha256", help="调用方持有的内容 hash")
+    parser.add_argument(
+        "--role",
+        required=True,
+        help="调用方本轮角色（必填），如 cc:implementer / codex:reviewer",
+    )
+    parser.add_argument(
+        "--phase",
+        required=True,
+        help="调用方本轮阶段（必填），如 build / review / fix",
+    )
+    parser.add_argument(
+        "--expected-sha256",
+        dest="expected_sha256",
+        required=True,
+        help="调用方持有的内容 hash（必填，64 位十六进制）",
+    )
     parser.add_argument(
         "--project-registry",
         dest="project_registry_path",
@@ -599,6 +787,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="requirement_index.json 路径覆盖（默认 task-system 生产路径）",
     )
+    parser.add_argument(
+        "--vault-root",
+        dest="vault_root",
+        default=None,
+        help="追溯链 vault 根目录覆盖（默认 /home/liuyan/agent/vault）",
+    )
     args = parser.parse_args(argv)
 
     result = validate_dispatch_brief(
@@ -608,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_sha256=args.expected_sha256,
         project_registry_path=args.project_registry_path,
         requirement_index_path=args.requirement_index_path,
+        vault_root=args.vault_root,
     )
     payload: dict[str, Any] = {
         "ok": result.ok,

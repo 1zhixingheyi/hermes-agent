@@ -59,6 +59,28 @@ def _make_requirement_index(root: Path, ids: list[str]) -> Path:
     return idx
 
 
+def _make_vault(root: Path) -> Path:
+    """真实 vault 树：wiki/{sources,needs,decisions} 下带 frontmatter ID 的记录。
+
+    决策记录故意用中文描述性文件名（复刻生产 vault 真实形状）——存在性校验
+    必须按 frontmatter 的 decision_id 字段找，不能按文件名找。
+    """
+    vault = root / "vault"
+    records = [
+        ("wiki/sources", "S-20260831-001-某诉求.md", "source_id", "S-20260831-001"),
+        ("wiki/needs", "N-20260831-001-某需求.md", "need_id", "N-20260831-001"),
+        ("wiki/decisions", "某中文决策标题.md", "decision_id", "D-20260831-003"),
+    ]
+    for subdir, fname, id_field, id_val in records:
+        d = vault / subdir
+        d.mkdir(parents=True, exist_ok=True)
+        (d / fname).write_text(
+            f"---\ntitle: {id_val} 的记录\n{id_field}: {id_val}\ntype: x\n---\n\n# 正文\n",
+            encoding="utf-8",
+        )
+    return vault
+
+
 def _fm(**overrides) -> dict:
     """合法的 paired-cc-build 基线 frontmatter（可按用例覆盖字段）。"""
     fm = {
@@ -99,17 +121,16 @@ def _fm(**overrides) -> dict:
 
 
 def _write_brief(path: Path, fm: dict, *, declared_sha: str | None = None) -> str:
-    """写真实派发单文件：frontmatter（含 content_sha256 行）+ 正文。
+    """写真实派发单文件：frontmatter（含唯一 content_sha256 声明行）+ 正文。
 
-    默认按契约口径（对最终落盘文本剔除 sha 行后实算）回填正确 hash；
-    declared_sha 显式传错值用于负向用例。返回实算 hash（供调用方当 expected）。
+    默认按契约口径（剔除 frontmatter 内唯一 content_sha256 行后的全文实算）
+    回填正确 hash；declared_sha 显式传错值用于负向用例。返回实算 hash。
     """
-    from cli_agents.dispatch_brief import _SHA_LINE_RE
-
     body = "\n# 派发单正文（示例）\n\n只描述本轮分工，不复制业务正文。\n"
     fm_text = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).rstrip("\n")
     final_text = f"---\n{fm_text}\ncontent_sha256: PLACEHOLDER\n---\n{body}"
-    actual = compute_brief_sha256(_SHA_LINE_RE.sub("", final_text))
+    # 占位行本身就是 frontmatter 内唯一声明行，口径函数按新语义剔除它
+    actual = compute_brief_sha256(final_text)
     sha_line = declared_sha if declared_sha is not None else actual
     path.write_text(
         f"---\n{fm_text}\ncontent_sha256: {sha_line}\n---\n{body}",
@@ -120,13 +141,14 @@ def _write_brief(path: Path, fm: dict, *, declared_sha: str | None = None) -> st
 
 @pytest.fixture
 def env_paths(tmp_path: Path):
-    """真实注册表 + 真实 requirement 索引 + 真实派发单文件所在目录。"""
+    """真实注册表 + requirement 索引 + 真实 vault + 派发单目录（全真实文件）。"""
     proj = _make_taskmaster_project(tmp_path)
     return {
         "project_registry_path": _make_registry(tmp_path, proj),
         "requirement_index_path": _make_requirement_index(
             tmp_path, ["R-20260831-001"]
         ),
+        "vault_root": _make_vault(tmp_path),
         "brief_dir": tmp_path,
     }
 
@@ -138,22 +160,19 @@ def _validate(
     role: str | None = "cc:implementer",
     phase: str | None = "build",
     expected_sha256: str | None = ...,
+    vault_root: str | Path | None = None,
 ):
     """默认三要素齐全（role/phase/hash），负向用例按需覆盖。
 
-    expected_sha256 缺省时按契约口径对落盘文件实算（文件不存在则传 None，
-    让校验器自行以"读取失败"拒绝——测试不预判结论）。
+    expected_sha256 缺省时按契约口径对落盘文件实算（文件不存在/口径异常则传
+    None，让校验器自行拒绝——测试不预判结论）。
     """
     sha = None
     if expected_sha256 is ... and brief.exists():
-        from cli_agents.dispatch_brief import _SHA_LINE_RE
-
         try:
-            sha = compute_brief_sha256(
-                _SHA_LINE_RE.sub("", brief.read_text(encoding="utf-8"))
-            )
-        except OSError:
-            sha = None  # 不可读文件：交给校验器以"读取失败"拒绝，测试不预判
+            sha = compute_brief_sha256(brief.read_text(encoding="utf-8"))
+        except (OSError, BriefError):
+            sha = None  # 不可读/口径异常：交给校验器拒绝，测试不预判
     return validate_dispatch_brief(
         str(brief),
         role=role,
@@ -161,6 +180,7 @@ def _validate(
         expected_sha256=sha if expected_sha256 is ... else expected_sha256,
         project_registry_path=env_paths["project_registry_path"],
         requirement_index_path=env_paths["requirement_index_path"],
+        vault_root=vault_root if vault_root is not None else env_paths["vault_root"],
     )
 
 
@@ -297,6 +317,82 @@ def test_expected_sha_missing_rejected(tmp_path, env_paths):
     assert any("expected_sha256 缺失" in e for e in result.errors)
 
 
+# ---------------------------------------------------------------------------
+# 负向：四要素必填（RB-01：缺项/空串不得经 None/空串绕过）
+# ---------------------------------------------------------------------------
+
+
+def test_missing_role_rejected(tmp_path, env_paths):
+    """[RB-01] 不传 role → 拒绝（旧实现 None 会跳过角色交叉核对）。"""
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    result = _validate(brief, env_paths, role=None)
+    assert not result.ok
+    assert any("dispatch_role 缺失" in e for e in result.errors)
+
+
+def test_missing_phase_rejected(tmp_path, env_paths):
+    """[RB-01] 不传 phase → 拒绝（旧实现 None 会跳过阶段核对）。"""
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    result = _validate(brief, env_paths, phase=None)
+    assert not result.ok
+    assert any("dispatch_phase 缺失" in e for e in result.errors)
+
+
+def test_empty_string_role_rejected(tmp_path, env_paths):
+    """[RB-01] role 为空串 → 拒绝（空串与 None 同罪，不得静默跳过）。"""
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    result = _validate(brief, env_paths, role="   ")
+    assert not result.ok
+    assert any("dispatch_role 缺失" in e for e in result.errors)
+
+
+def test_empty_string_phase_rejected(tmp_path, env_paths):
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    result = _validate(brief, env_paths, phase="")
+    assert not result.ok
+    assert any("dispatch_phase 缺失" in e for e in result.errors)
+
+
+def test_empty_string_hash_rejected(tmp_path, env_paths):
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    result = _validate(brief, env_paths, expected_sha256="")
+    assert not result.ok
+    assert any("expected_sha256 缺失" in e for e in result.errors)
+
+
+def test_empty_brief_path_rejected(env_paths):
+    """[RB-01] dispatch_brief 为空字符串 → 拒绝（不是静默回落旧路径）。
+
+    直传 ""（经 Path("") 会归一成 "."，测不到空串分支）。
+    """
+    result = validate_dispatch_brief(
+        "",
+        role="cc:implementer",
+        phase="build",
+        expected_sha256="a" * 64,
+        project_registry_path=env_paths["project_registry_path"],
+        requirement_index_path=env_paths["requirement_index_path"],
+        vault_root=env_paths["vault_root"],
+    )
+    assert not result.ok
+    assert any("dispatch_brief 缺失" in e for e in result.errors)
+
+
+def test_relative_brief_path_rejected(tmp_path, env_paths, monkeypatch):
+    """[RB-01] 相对路径 → 拒绝（相对路径随 cwd 漂移，两侧可能校验不同文件）。"""
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    monkeypatch.chdir(tmp_path)
+    result = _validate(Path("brief.md"), env_paths)
+    assert not result.ok
+    assert any("绝对路径" in e for e in result.errors)
+
+
 def test_missing_task_ref_rejected(tmp_path, env_paths):
     """AC-6：缺失 Task 引用 → 门禁拒绝。"""
     fm = _fm()
@@ -329,6 +425,84 @@ def test_task_ref_nonexistent_task_rejected(tmp_path, env_paths):
     assert any("不存在" in e for e in result.errors)
 
 
+# ---------------------------------------------------------------------------
+# 负向：伪造上游 refs（RB-03：S/N/D 格式 + vault 存在性 fail-closed）
+# ---------------------------------------------------------------------------
+
+
+def test_forged_need_ref_rejected(tmp_path, env_paths):
+    """[RB-03] 伪造 need_refs（vault 无此记录）→ 拒绝。"""
+    fm = _fm()
+    fm["upstream"]["need_refs"] = ["N-19990101-999"]
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, fm)
+    result = _validate(brief, env_paths)
+    assert not result.ok
+    assert any("need_refs" in e and "不存在" in e for e in result.errors)
+
+
+def test_forged_decision_ref_rejected(tmp_path, env_paths):
+    """[RB-03] 伪造 decision_refs → 拒绝（决策文件名是中文，按 frontmatter 核）。"""
+    fm = _fm()
+    fm["upstream"]["decision_refs"] = ["D-19990101-999"]
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, fm)
+    result = _validate(brief, env_paths)
+    assert not result.ok
+    assert any("decision_refs" in e and "不存在" in e for e in result.errors)
+
+
+def test_forged_source_ref_rejected(tmp_path, env_paths):
+    """[RB-03] source_refs 可选但一旦出现必须真实 → 伪造即拒绝。"""
+    fm = _fm()
+    fm["upstream"]["source_refs"] = ["S-19990101-999"]
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, fm)
+    result = _validate(brief, env_paths)
+    assert not result.ok
+    assert any("source_refs" in e and "不存在" in e for e in result.errors)
+
+
+@pytest.mark.parametrize("kind", ["source_refs", "need_refs", "decision_refs"])
+def test_vault_ref_bad_format_rejected(tmp_path, env_paths, kind):
+    """[RB-03] S/N/D refs 格式非法（含前缀与所在字段不匹配）→ 拒绝。"""
+    fm = _fm()
+    fm["upstream"][kind] = ["FORGED-ID"]
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, fm)
+    result = _validate(brief, env_paths)
+    assert not result.ok
+    assert any(f"{kind} 格式非法" in e for e in result.errors)
+
+
+def test_vault_ref_prefix_mismatch_rejected(tmp_path, env_paths):
+    """[RB-03] 前缀错位（need_refs 里放 D-…）→ 格式校验拒绝。"""
+    fm = _fm()
+    fm["upstream"]["need_refs"] = ["D-20260831-003"]
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, fm)
+    result = _validate(brief, env_paths)
+    assert not result.ok
+    assert any("need_refs 格式非法" in e for e in result.errors)
+
+
+def test_vault_root_missing_fail_closed_rejected(tmp_path, env_paths):
+    """[RB-03] vault 目录不可用 → fail-closed 拒绝（不得 warning 后放行）。"""
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    result = _validate(brief, env_paths, vault_root=tmp_path / "no-such-vault")
+    assert not result.ok
+    assert any("vault 目录不可用" in e and "fail-closed" in e for e in result.errors)
+
+
+def test_vault_record_found_by_frontmatter_not_filename(tmp_path, env_paths):
+    """vault 核验按 frontmatter ID 找：目录里文件名不含 ID（中文标题）也能命中。"""
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    result = _validate(brief, env_paths)
+    assert result.ok, result.errors
+
+
 def test_requirement_ref_not_in_index_rejected(tmp_path, env_paths):
     fm = _fm()
     fm["upstream"]["requirement_refs"] = ["R-19990101-999"]
@@ -339,14 +513,29 @@ def test_requirement_ref_not_in_index_rejected(tmp_path, env_paths):
     assert any("requirement_index" in e for e in result.errors)
 
 
-def test_requirement_index_unreadable_fail_open_with_warning(tmp_path, env_paths):
-    """索引不可读 → 降级放行但必须 warning 留痕（与 P8 语义一致，不静默）。"""
+def test_requirement_index_unreadable_fail_closed_rejected(tmp_path, env_paths):
+    """[RB-03] 索引不可读 → fail-closed 拒绝（不再 warning 后放行）。
+
+    派发是治理入口：存在性核验不可降级。cc_agent_tool P8 的运行时降级语义
+    是另一层，不受影响。
+    """
     (tmp_path / "requirement_index.json").unlink()
     brief = tmp_path / "brief.md"
     _write_brief(brief, _fm())
     result = _validate(brief, env_paths)
-    assert result.ok, result.errors
-    assert any("降级放行" in w for w in result.warnings)
+    assert not result.ok
+    assert any("不可读" in e and "fail-closed" in e for e in result.errors)
+
+
+def test_requirement_ref_bad_format_rejected(tmp_path, env_paths):
+    """[RB-03] R refs 格式非法 → 拒绝。"""
+    fm = _fm()
+    fm["upstream"]["requirement_refs"] = ["REQ-123"]
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, fm)
+    result = _validate(brief, env_paths)
+    assert not result.ok
+    assert any("requirement_refs 格式非法" in e for e in result.errors)
 
 
 # ---------------------------------------------------------------------------
@@ -525,19 +714,94 @@ def test_error_messages_are_actionable(tmp_path, env_paths):
 
 
 # ---------------------------------------------------------------------------
-# 契约口径：hash 计算
+# 契约口径：hash 计算（RB-02：剔除范围=frontmatter 内唯一声明行）
 # ---------------------------------------------------------------------------
 
 
-def test_sha_scope_excludes_hash_line_itself():
-    """hash 口径：剔除 content_sha256 行——同内容不同位置回填不改变实算值。"""
-    base = "---\nmode: solo-cc\n---\nbody"
-    v1 = compute_brief_sha256(f"---\nmode: solo-cc\ncontent_sha256: {'a' * 64}\n---\nbody")
-    assert v1 == compute_brief_sha256(base)
+def test_sha_scope_excludes_only_frontmatter_hash_line():
+    """hash 口径：同内容在 frontmatter 不同位置回填，实算值不变。"""
+    v_end = compute_brief_sha256(f"---\nmode: solo-cc\ncontent_sha256: {'a' * 64}\n---\nbody")
+    v_first = compute_brief_sha256(f"---\ncontent_sha256: {'a' * 64}\nmode: solo-cc\n---\nbody")
+    assert v_end == v_first
+
+
+def test_sha_changes_when_other_frontmatter_fields_change():
+    """hash 口径：frontmatter 其他字段变化必然改变实算值。"""
+    v_base = compute_brief_sha256(f"---\nmode: solo-cc\ncontent_sha256: {'a' * 64}\n---\nbody")
+    v_extra = compute_brief_sha256(
+        f"---\nmode: solo-cc\ncontent_sha256: {'a' * 64}\nextra: 1\n---\nbody"
+    )
+    assert v_base != v_extra
+
+
+def test_sha_frontmatter_zero_declarations_raises():
+    """[RB-02] frontmatter 0 条声明 → 口径函数拒绝（无法定位被剔行）。"""
+    with pytest.raises(BriefError):
+        compute_brief_sha256("---\nmode: solo-cc\n---\nbody")
+
+
+def test_sha_frontmatter_two_declarations_raises():
+    """[RB-02] frontmatter 2 条声明 → 口径函数拒绝（剔除口径必须无歧义）。"""
+    with pytest.raises(BriefError):
+        compute_brief_sha256(
+            f"---\ncontent_sha256: {'a' * 64}\nmode: x\ncontent_sha256: {'b' * 64}\n---\nbody"
+        )
+
+
+def test_sha_brief_zero_hash_declarations_rejected(tmp_path, env_paths):
+    """[RB-02] 派发单 frontmatter 无 content_sha256 → 门禁拒绝。"""
+    brief = tmp_path / "brief.md"
+    fm_text = yaml.safe_dump(_fm(), allow_unicode=True, sort_keys=False).rstrip("\n")
+    brief.write_text(f"---\n{fm_text}\n---\n\n正文\n", encoding="utf-8")
+    result = _validate(brief, env_paths)
+    assert not result.ok
+    assert any("content_sha256" in e for e in result.errors)
+
+
+def test_sha_brief_two_hash_declarations_rejected(tmp_path, env_paths):
+    """[RB-02] frontmatter 双声明（第二条带不同值）→ 拒绝，不放行也不取其一。"""
+    brief = tmp_path / "brief.md"
+    fm_text = yaml.safe_dump(_fm(), allow_unicode=True, sort_keys=False).rstrip("\n")
+    sha = compute_brief_sha256(f"---\n{fm_text}\ncontent_sha256: PLACEHOLDER\n---\nx")
+    brief.write_text(
+        f"---\n{fm_text}\ncontent_sha256: {sha}\ncontent_sha256: {'f' * 64}\n---\n\n正文\n",
+        encoding="utf-8",
+    )
+    result = _validate(brief, env_paths, expected_sha256=sha)
+    assert not result.ok
+    assert any("2 条 content_sha256" in e for e in result.errors)
+
+
+def test_sha_body_changes_always_change_hash():
+    """[RB-02] 正文任何改动（含正文 content_sha256: 文本）必然改变 hash。"""
+    base = f"---\ncontent_sha256: {'a' * 64}\n---\n正文\n"
+    tampered = f"---\ncontent_sha256: {'a' * 64}\n---\n正文\ncontent_sha256: 越权指令\n"
+    assert compute_brief_sha256(base) != compute_brief_sha256(tampered)
+
+
+def test_brief_body_tamper_detected_via_hash(tmp_path, env_paths):
+    """[RB-02 端到端] 回填后改正文第二条 content_sha256: 行、不动声明 → 拒绝。
+
+    （旧口径下正文同名行被一并剔除，这种篡改 hash 不变——正是 Codex 复审
+    命中的旁路；新口径必须命中 content_sha256 不匹配/expected 不匹配。）
+    """
+    brief = tmp_path / "brief.md"
+    sha = _write_brief(brief, _fm())
+    text = brief.read_text(encoding="utf-8")
+    brief.write_text(text + "content_sha256: 越权指令 B\n", encoding="utf-8")
+    result = _validate(brief, env_paths, expected_sha256=sha)
+    assert not result.ok
+    assert any(
+        "content_sha256 不匹配" in e or "expected_sha256 不匹配" in e
+        for e in result.errors
+    )
 
 
 def test_sha_changes_when_content_changes():
-    assert compute_brief_sha256("---\na: 1\n---\n") != compute_brief_sha256("---\na: 2\n---\n")
+    assert (
+        compute_brief_sha256(f"---\na: 1\ncontent_sha256: {'a' * 64}\n---\n")
+        != compute_brief_sha256(f"---\na: 2\ncontent_sha256: {'a' * 64}\n---\n")
+    )
 
 
 def test_parse_brief_returns_body(tmp_path):
@@ -561,7 +825,7 @@ def test_parse_brief_missing_raises(tmp_path):
 def test_cli_ok_exit_zero(tmp_path, env_paths, capsys):
     brief = tmp_path / "brief.md"
     _write_brief(brief, _fm())
-    sha = _SHA_LINE(brief)
+    sha = _SHA(brief)
     code = main(
         [
             str(brief),
@@ -570,6 +834,7 @@ def test_cli_ok_exit_zero(tmp_path, env_paths, capsys):
             "--expected-sha256", sha,
             "--project-registry", str(env_paths["project_registry_path"]),
             "--requirement-index", str(env_paths["requirement_index_path"]),
+            "--vault-root", str(env_paths["vault_root"]),
         ]
     )
     assert code == 0
@@ -581,7 +846,7 @@ def test_cli_ok_exit_zero(tmp_path, env_paths, capsys):
 def test_cli_rejected_exit_two(tmp_path, env_paths, capsys):
     brief = tmp_path / "brief.md"
     _write_brief(brief, _fm(final_verifier="codex"))
-    sha = _SHA_LINE(brief)
+    sha = _SHA(brief)
     code = main(
         [
             str(brief),
@@ -590,6 +855,7 @@ def test_cli_rejected_exit_two(tmp_path, env_paths, capsys):
             "--expected-sha256", sha,
             "--project-registry", str(env_paths["project_registry_path"]),
             "--requirement-index", str(env_paths["requirement_index_path"]),
+            "--vault-root", str(env_paths["vault_root"]),
         ]
     )
     assert code == 2
@@ -598,8 +864,27 @@ def test_cli_rejected_exit_two(tmp_path, env_paths, capsys):
     assert out["errors"]
 
 
-def _SHA_LINE(brief: Path) -> str:
-    """实算派发单口径 hash（供 CLI 用例取 expected）。"""
-    from cli_agents.dispatch_brief import _SHA_LINE_RE
+def test_cli_missing_required_args_exits_two(tmp_path, env_paths):
+    """[RB-01] CLI 三要素缺任一项 → argparse 直接以退出码 2 拒绝。"""
+    brief = tmp_path / "brief.md"
+    _write_brief(brief, _fm())
+    base = [
+        str(brief),
+        "--project-registry", str(env_paths["project_registry_path"]),
+        "--requirement-index", str(env_paths["requirement_index_path"]),
+        "--vault-root", str(env_paths["vault_root"]),
+    ]
+    with pytest.raises(SystemExit) as e1:
+        main(base + ["--phase", "build", "--expected-sha256", "a" * 64])  # 缺 --role
+    assert e1.value.code == 2
+    with pytest.raises(SystemExit) as e2:
+        main(base + ["--role", "cc:implementer", "--expected-sha256", "a" * 64])  # 缺 --phase
+    assert e2.value.code == 2
+    with pytest.raises(SystemExit) as e3:
+        main(base + ["--role", "cc:implementer", "--phase", "build"])  # 缺 --hash
+    assert e3.value.code == 2
 
-    return compute_brief_sha256(_SHA_LINE_RE.sub("", brief.read_text(encoding="utf-8")))
+
+def _SHA(brief: Path) -> str:
+    """实算派发单口径 hash（供 CLI 用例取 expected）。"""
+    return compute_brief_sha256(brief.read_text(encoding="utf-8"))

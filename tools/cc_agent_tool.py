@@ -845,14 +845,45 @@ def _build_trace_context(args: dict, workdir: str | None):
 # 任务正文里的任何 ---（表格/分节/前置 YAML）都会误判"已注入"导致静默跳过
 # （R-20260831-001 派发单治理缺口 6）。标记是 HTML 注释，不会被渲染，
 # 也不会与正文冲突；注入始终由代码写入标记行，模板文件内容不参与判重。
+# [USER-PATCH: backend-dispatch-brief-20260831-r2] MF-01（Codex 复审）：
+# 只凭公开起始标记判"已注入"可被裸标记伪造——标记在、模板块不在 → 静默
+# 漏注入。注入块改为 begin/end 闭环标记 + 块内容与当前模板文件比对：
+# end 标记缺失或块内容被篡改 → warning 留痕并安全补注入完整块（re-injected），
+# 绝不因"标记存在"而静默跳过。
 _DELIVERY_TEMPLATE_MARKER = "<!-- hermes:delivery-template:v1 -->"
+_DELIVERY_TEMPLATE_END_MARKER = "<!-- /hermes:delivery-template:v1 -->"
 
 # 注入结果状态（写入 trace_context 供运行台账观测，缺文件/读失败不再静默）
 _DELIVERY_STATUS_INJECTED = "injected"
 _DELIVERY_STATUS_ALREADY = "already-injected"
+_DELIVERY_STATUS_REINJECTED = "re-injected"  # 标记在但完整块校验失败 → 安全补注入
 _DELIVERY_STATUS_MISSING = "missing-template-file"
 _DELIVERY_STATUS_EMPTY = "empty-template"
 _DELIVERY_STATUS_ERROR = "read-error"
+
+
+def _delivery_block(tpl: str) -> str:
+    """完整注入块：begin 标记 + --- 分隔 + 模板内容 + end 标记（闭环可校验）。"""
+    return f"{_DELIVERY_TEMPLATE_MARKER}\n\n---\n\n{tpl}\n\n{_DELIVERY_TEMPLATE_END_MARKER}"
+
+
+def _has_valid_delivery_block(task: str, tpl: str) -> bool:
+    """task 中已存在**完整且未被篡改**的注入块才视为已注入。
+
+    必须同时满足：begin 标记存在、其后存在 end 标记、两标记之间的块内容
+    与当前模板文件一致（MF-01：裸标记/缺 end/被篡改的块都不算已注入）。
+    扫描全部 begin 标记而非只看第一个——补注入（re-injected）会在尾部追加
+    完整块，早期残留的裸标记不能掩盖它。
+    """
+    want_inner = f"---\n\n{tpl.strip()}"
+    pos = task.find(_DELIVERY_TEMPLATE_MARKER)
+    while pos >= 0:
+        content_start = pos + len(_DELIVERY_TEMPLATE_MARKER)
+        end = task.find(_DELIVERY_TEMPLATE_END_MARKER, content_start)
+        if end >= 0 and task[content_start:end].strip() == want_inner:
+            return True
+        pos = task.find(_DELIVERY_TEMPLATE_MARKER, pos + 1)
+    return False
 
 
 def _inject_delivery_template(task: str) -> tuple[str, str]:
@@ -862,11 +893,12 @@ def _inject_delivery_template(task: str) -> tuple[str, str]:
     [USER-PATCH: backend-dispatch-brief-20260831] 缺文件/读取失败不再静默：
     返回 (task, status)，status 记入 trace_context（运行台账可查）并 warning
     留痕；去重用稳定标记 _DELIVERY_TEMPLATE_MARKER，不用普通 --- 分隔线。
+    [USER-PATCH: backend-dispatch-brief-20260831-r2] 完整块校验（MF-01）：
+    只有 begin/end 闭环标记且块内容与当前模板一致的才算 already-injected；
+    裸标记/缺 end/块被篡改 → warning + 安全补注入完整块（re-injected）。
     """
     from pathlib import Path
     tpl_path = Path.home() / ".hermes" / "cli_agents" / "delivery_template.md"
-    if _DELIVERY_TEMPLATE_MARKER in task:
-        return task, _DELIVERY_STATUS_ALREADY
     try:
         if not tpl_path.exists():
             logger.warning(
@@ -887,8 +919,16 @@ def _inject_delivery_template(task: str) -> tuple[str, str]:
             tpl_path, _DELIVERY_STATUS_EMPTY,
         )
         return task, _DELIVERY_STATUS_EMPTY
-    block = f"{_DELIVERY_TEMPLATE_MARKER}\n\n---\n\n{tpl}"
-    return task.rstrip() + "\n\n" + block + "\n", _DELIVERY_STATUS_INJECTED
+    if _DELIVERY_TEMPLATE_MARKER in task:
+        if _has_valid_delivery_block(task, tpl):
+            return task, _DELIVERY_STATUS_ALREADY
+        logger.warning(
+            "delivery 模板标记存在但完整块校验失败（裸标记/缺结束标记/块被篡改）"
+            "——不静默跳过，安全补注入完整块（status=%s）",
+            _DELIVERY_STATUS_REINJECTED,
+        )
+        return task.rstrip() + "\n\n" + _delivery_block(tpl) + "\n", _DELIVERY_STATUS_REINJECTED
+    return task.rstrip() + "\n\n" + _delivery_block(tpl) + "\n", _DELIVERY_STATUS_INJECTED
 
 
 def _gate_dispatch_brief(args: dict) -> tuple[dict | None, str]:
@@ -902,10 +942,20 @@ def _gate_dispatch_brief(args: dict) -> tuple[dict | None, str]:
 
     返回 (brief_data, gate_error)。brief_data=None 且 gate_error="" 表示本轮
     未走派发单路径（兼容旧调用，refs 语义不变）。
+    [USER-PATCH: backend-dispatch-brief-20260831-r2] RB-01（Codex 复审）：
+    dispatch_brief 传了但为空字符串 → 明确拒绝（不得静默回落旧路径——
+    传了字段就是走派发单路径，四要素缺一不可）。role/phase/hash 的必填
+    由共用校验器强制，本入口不再放过任何 None。
     """
     brief_path = args.get("dispatch_brief")
-    if not brief_path:
+    if brief_path is None:
         return None, ""
+    if not str(brief_path).strip():
+        return None, (
+            "派发执行单门禁拒绝: dispatch_brief 为空字符串——传了 dispatch_brief"
+            " 字段即走派发单路径，四要素（绝对路径+角色+阶段+hash）缺一不可；"
+            "不走派发单路径就不要传该字段"
+        )
     from cli_agents.dispatch_brief import validate_dispatch_brief
 
     result = validate_dispatch_brief(
