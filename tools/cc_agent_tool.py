@@ -867,22 +867,46 @@ def _delivery_block(tpl: str) -> str:
     return f"{_DELIVERY_TEMPLATE_MARKER}\n\n---\n\n{tpl}\n\n{_DELIVERY_TEMPLATE_END_MARKER}"
 
 
+def _marker_line_spans(text: str, marker: str) -> list[tuple[int, int]]:
+    """text 中"独占一行"的 marker 的 (行起点, 行尾) 偏移列表。
+
+    [USER-PATCH: backend-dispatch-brief-20260831-r3] RRB-01（Codex r2 复审）：
+    契约收敛为**标记必须独占一行**（整行仅含 marker，允许行首行尾空白）才具
+    结构意义。真实模板正文以行内代码/说明文字提及标记（不独占行），不得被
+    当成块边界——否则第一次注入后块校验永远失败，第二次误判被篡改并重复
+    追加模板（RB-3 重复注入）。子串查找（in/find）因此全部废弃。
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for line in text.split("\n"):
+        end = pos + len(line)
+        if line.strip() == marker:
+            spans.append((pos, end))
+        pos = end + 1
+    return spans
+
+
 def _has_valid_delivery_block(task: str, tpl: str) -> bool:
     """task 中已存在**完整且未被篡改**的注入块才视为已注入。
 
-    必须同时满足：begin 标记存在、其后存在 end 标记、两标记之间的块内容
-    与当前模板文件一致（MF-01：裸标记/缺 end/被篡改的块都不算已注入）。
-    扫描全部 begin 标记而非只看第一个——补注入（re-injected）会在尾部追加
-    完整块，早期残留的裸标记不能掩盖它。
+    必须同时满足：独占行的 begin 标记存在、其后存在独占行的 end 标记、
+    两标记行之间的块内容与当前模板文件一致（MF-01：裸标记/缺 end/被篡改
+    的块都不算已注入）。遍历全部 begin 行而非只看第一个——补注入
+    （re-injected）会在尾部追加完整块，早期残留的裸标记不能掩盖它。
     """
     want_inner = f"---\n\n{tpl.strip()}"
-    pos = task.find(_DELIVERY_TEMPLATE_MARKER)
-    while pos >= 0:
-        content_start = pos + len(_DELIVERY_TEMPLATE_MARKER)
-        end = task.find(_DELIVERY_TEMPLATE_END_MARKER, content_start)
-        if end >= 0 and task[content_start:end].strip() == want_inner:
-            return True
-        pos = task.find(_DELIVERY_TEMPLATE_MARKER, pos + 1)
+    begin_spans = _marker_line_spans(task, _DELIVERY_TEMPLATE_MARKER)
+    if not begin_spans:
+        return False
+    end_spans = _marker_line_spans(task, _DELIVERY_TEMPLATE_END_MARKER)
+    for _bs, be in begin_spans:
+        for es, _ee in end_spans:
+            if es <= be:  # end 行必须位于 begin 行之后
+                continue
+            # 只认 begin 之后第一条 end 行（块的闭合边界）
+            if task[be + 1:es].strip() == want_inner:
+                return True
+            break
     return False
 
 
@@ -919,11 +943,11 @@ def _inject_delivery_template(task: str) -> tuple[str, str]:
             tpl_path, _DELIVERY_STATUS_EMPTY,
         )
         return task, _DELIVERY_STATUS_EMPTY
-    if _DELIVERY_TEMPLATE_MARKER in task:
+    if _marker_line_spans(task, _DELIVERY_TEMPLATE_MARKER):
         if _has_valid_delivery_block(task, tpl):
             return task, _DELIVERY_STATUS_ALREADY
         logger.warning(
-            "delivery 模板标记存在但完整块校验失败（裸标记/缺结束标记/块被篡改）"
+            "delivery 模板独占行标记存在但完整块校验失败（裸标记/缺结束标记/块被篡改）"
             "——不静默跳过，安全补注入完整块（status=%s）",
             _DELIVERY_STATUS_REINJECTED,
         )
