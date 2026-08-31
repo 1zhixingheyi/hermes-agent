@@ -609,6 +609,9 @@ CC_AGENT_TASK_SCHEMA = {
         "CC 在隔离会话里跑完，返回结果文本 + 用量（cost/tokens/turns）。"
         "适合：读改代码、多轮探索、跑分析。不适合需要 Hermes 当前上下文的对话。"
         "[T11] 不同 workdir 用独立常驻后端（多项目并发），同 workdir 串行续对话。"
+        "[USER-PATCH: backend-dispatch-brief-20260831] 推荐走派发单路径：只传 "
+        "dispatch_brief+dispatch_role+dispatch_phase+expected_sha256 四要素，"
+        "门禁（CC/Codex 共用 cli_agents.dispatch_brief 校验器）通过才执行。"
     ),
     "parameters": {
         "type": "object",
@@ -639,6 +642,35 @@ CC_AGENT_TASK_SCHEMA = {
                 "type": "boolean",
                 "description": "true=后台执行（立即返回 run_id，完成后通知）；false=同步等待",
                 "default": True,
+            },
+            # [USER-PATCH: backend-dispatch-brief-20260831] D-20260831-003 / R-20260831-001
+            # 派发执行单路径（推荐）：只传派发单绝对路径 + 本轮角色 + 阶段 + 内容
+            # hash 四要素。门禁 fail-closed：读取失败/hash 不匹配/缺 Task 引用/
+            # 角色冲突/final_verifier 非 Hermes/缺停止条件/scope 或验收证据缺失/
+            # 建议级冒充 release-blocking 一律拒绝执行。走此路径时 *_refs 以派发单
+            # 为唯一事实源（显式传参被忽略并留痕），不形成双事实源。
+            "dispatch_brief": {
+                "type": "string",
+                "description": (
+                    "派发执行单绝对路径（Hermes 按 dispatch-brief-template.md 落盘）。"
+                    "传入即启用统一 fail-closed 门禁；必须同时传 dispatch_role/"
+                    "dispatch_phase/expected_sha256。"
+                ),
+            },
+            "dispatch_role": {
+                "type": "string",
+                "description": "本轮角色 '<backend>:<duty>'，如 cc:implementer / codex:reviewer",
+            },
+            "dispatch_phase": {
+                "type": "string",
+                "description": "本轮阶段（须在派发单 allowed_phases 内，如 build/review/fix）",
+            },
+            "expected_sha256": {
+                "type": "string",
+                "description": (
+                    "派发单内容 hash（64 位 hex，口径=剔除 content_sha256 行的全文"
+                    " sha256）。与实算不一致立即停止。"
+                ),
             },
             # [USER-PATCH: p5-trace-context-20260819] SCHEMA-20260819-001 §4
             # 派发时声明追溯上下文，写入 PG agent_tasks.trace_context。
@@ -808,22 +840,86 @@ def _build_trace_context(args: dict, workdir: str | None):
     return requirement_refs, _derive_project_canonical(workdir), trace_ctx
 
 
-def _inject_delivery_template(task: str) -> str:
+# [USER-PATCH: backend-dispatch-brief-20260831] 交付模板去重改用稳定标记：
+# 旧实现以"task 末尾 200 字符内出现普通 Markdown 分隔线 ---"判断已注入——
+# 任务正文里的任何 ---（表格/分节/前置 YAML）都会误判"已注入"导致静默跳过
+# （R-20260831-001 派发单治理缺口 6）。标记是 HTML 注释，不会被渲染，
+# 也不会与正文冲突；注入始终由代码写入标记行，模板文件内容不参与判重。
+_DELIVERY_TEMPLATE_MARKER = "<!-- hermes:delivery-template:v1 -->"
+
+# 注入结果状态（写入 trace_context 供运行台账观测，缺文件/读失败不再静默）
+_DELIVERY_STATUS_INJECTED = "injected"
+_DELIVERY_STATUS_ALREADY = "already-injected"
+_DELIVERY_STATUS_MISSING = "missing-template-file"
+_DELIVERY_STATUS_EMPTY = "empty-template"
+_DELIVERY_STATUS_ERROR = "read-error"
+
+
+def _inject_delivery_template(task: str) -> tuple[str, str]:
     """[USER-PATCH: delivery-template-injection-20260706]
     自动在 task 末尾注入后端交付标准模板。
     模板文件：~/.hermes/cli_agents/delivery_template.md
-    文件不存在或读取失败时静默跳过（不阻断任务执行）。
+    [USER-PATCH: backend-dispatch-brief-20260831] 缺文件/读取失败不再静默：
+    返回 (task, status)，status 记入 trace_context（运行台账可查）并 warning
+    留痕；去重用稳定标记 _DELIVERY_TEMPLATE_MARKER，不用普通 --- 分隔线。
     """
+    from pathlib import Path
+    tpl_path = Path.home() / ".hermes" / "cli_agents" / "delivery_template.md"
+    if _DELIVERY_TEMPLATE_MARKER in task:
+        return task, _DELIVERY_STATUS_ALREADY
     try:
-        from pathlib import Path
-        tpl_path = Path.home() / ".hermes" / "cli_agents" / "delivery_template.md"
-        if tpl_path.exists():
-            tpl = tpl_path.read_text(encoding="utf-8").strip()
-            if tpl and "---" not in task[-200:]:
-                return task.rstrip() + "\n\n---\n\n" + tpl
-    except Exception:
-        pass
-    return task
+        if not tpl_path.exists():
+            logger.warning(
+                "delivery_template.md 缺失(%s)：交付标准未注入（status=%s）",
+                tpl_path, _DELIVERY_STATUS_MISSING,
+            )
+            return task, _DELIVERY_STATUS_MISSING
+        tpl = tpl_path.read_text(encoding="utf-8").strip()
+    except Exception as exc:  # noqa: BLE001 — 读取失败必须可观测，不再静默吞掉
+        logger.warning(
+            "delivery_template.md 读取失败(%s: %s)：交付标准未注入（status=%s）",
+            type(exc).__name__, exc, _DELIVERY_STATUS_ERROR,
+        )
+        return task, _DELIVERY_STATUS_ERROR
+    if not tpl:
+        logger.warning(
+            "delivery_template.md 为空(%s)：交付标准未注入（status=%s）",
+            tpl_path, _DELIVERY_STATUS_EMPTY,
+        )
+        return task, _DELIVERY_STATUS_EMPTY
+    block = f"{_DELIVERY_TEMPLATE_MARKER}\n\n---\n\n{tpl}"
+    return task.rstrip() + "\n\n" + block + "\n", _DELIVERY_STATUS_INJECTED
+
+
+def _gate_dispatch_brief(args: dict, workdir: str | None) -> tuple[dict | None, str]:
+    """[USER-PATCH: backend-dispatch-brief-20260831] 派发执行单 fail-closed 门禁。
+
+    D-20260831-003 / R-20260831-001：调用传 dispatch_brief（绝对路径）时，
+    先过 cli_agents.dispatch_brief 统一校验器（CC/Codex 共用同一套逻辑）。
+    任何拒绝（读取失败/hash 不匹配/缺 Task 引用/角色冲突/final_verifier 非
+    Hermes/缺停止条件/scope 或验收证据缺失/建议级冒充 release-blocking）都
+    在启动后端前返回错误——错误清单来自校验器，Hermes 可直接照着修任务书。
+
+    返回 (brief_data, gate_error)。brief_data=None 且 gate_error="" 表示本轮
+    未走派发单路径（兼容旧调用，refs 语义不变）。
+    """
+    brief_path = args.get("dispatch_brief")
+    if not brief_path:
+        return None, ""
+    from cli_agents.dispatch_brief import validate_dispatch_brief
+
+    result = validate_dispatch_brief(
+        brief_path,
+        role=args.get("dispatch_role"),
+        phase=args.get("dispatch_phase"),
+        expected_sha256=args.get("expected_sha256"),
+    )
+    if not result.ok:
+        lines = "\n".join(f"  - {e}" for e in result.errors)
+        return None, (
+            f"派发执行单门禁拒绝: {brief_path}\n以下问题修复（Hermes 改派发单）后重新派发:\n{lines}"
+        )
+    return result.brief or {}, ""
 
 
 def _handle_cc_agent_task(args: dict, **kw) -> str:
@@ -832,15 +928,56 @@ def _handle_cc_agent_task(args: dict, **kw) -> str:
     if not task:
         return tool_error("task 必填")
 
-    # [USER-PATCH: delivery-template-injection-20260706] 注入交付标准模板
-    task = _inject_delivery_template(task)
-
     workdir = args.get("workdir")
     requested = args.get("backend")
     conversation_id = args.get("conversation_id")
 
+    # [USER-PATCH: backend-dispatch-brief-20260831] 派发单硬门禁：先于模板注入
+    # 与 executor 初始化（最便宜的拒绝路径在前，不浪费 token/连接）。
+    brief_data, gate_error = _gate_dispatch_brief(args, workdir)
+    if gate_error:
+        return tool_error(gate_error)
+
+    # [USER-PATCH: delivery-template-injection-20260706] 注入交付标准模板
+    # [USER-PATCH: backend-dispatch-brief-20260831] 返回 (task, status)：
+    # 缺文件/读取失败 warning 留痕 + status 进 trace_context，不再静默。
+    task, delivery_status = _inject_delivery_template(task)
+
     # [USER-PATCH: p5-trace-context-20260819] P8 写入拦截：requirement_refs 必须真实存在
     requirement_refs, project_canonical, trace_ctx = _build_trace_context(args, workdir)
+    if brief_data is not None:
+        # [USER-PATCH: backend-dispatch-brief-20260831] 派发单是唯一事实源：
+        # 走派发单路径时 refs 一律取自派发单（校验器已核存在性），显式传参
+        # 只作冗余兼容——同时传了且与派发单不一致时以派发单为准并 warning
+        # 留痕，不形成第二套可独立演化的 refs。
+        upstream = brief_data.get("upstream") or {}
+        brief_req = [str(r) for r in (upstream.get("requirement_refs") or []) if str(r).strip()]
+        brief_dec = [str(r) for r in (upstream.get("decision_refs") or []) if str(r).strip()]
+        brief_need = [str(r) for r in (upstream.get("need_refs") or []) if str(r).strip()]
+        if sorted(requirement_refs or []) != sorted(brief_req) or \
+                args.get("requirement_refs") or args.get("decision_refs") or args.get("need_refs"):
+            logger.info(
+                "dispatch_brief 路径：显式 *_refs 参数与派发单合并时以派发单为准 "
+                "(brief=%s args 忽略)", brief_data.get("dispatch_id"),
+            )
+        requirement_refs = brief_req
+        trace_ctx["requirement_refs"] = brief_req
+        trace_ctx["decision_refs"] = brief_dec
+        trace_ctx["need_refs"] = brief_need
+        trace_ctx["dispatch_id"] = brief_data.get("dispatch_id")
+        trace_ctx["dispatch_sha256"] = args.get("expected_sha256")
+        # 派发单是治理入口，不取代运行台账：dispatch_* 只落 trace_context 供
+        # 观测，tasks.db/PG 仍只记录 run/process 状态（三层边界）。
+        provenance = (
+            f"【派发执行单】{args.get('dispatch_brief')}"
+            f"（sha256 已验证: {str(args.get('expected_sha256'))[:12]}…，"
+            f"本轮角色: {args.get('dispatch_role')}，阶段: {args.get('dispatch_phase')}，"
+            f"dispatch_id: {brief_data.get('dispatch_id')}）\n"
+            "开工前先读取该派发单并严格遵守其 scope/禁止事项/停止条件；"
+            "完成后按派发单 handoffs 交接。\n\n"
+        )
+        task = provenance + task
+    trace_ctx["delivery_template_status"] = delivery_status
     if requirement_refs:
         err = _validate_requirement_refs(requirement_refs)
         if err:
