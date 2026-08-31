@@ -891,7 +891,7 @@ def _inject_delivery_template(task: str) -> tuple[str, str]:
     return task.rstrip() + "\n\n" + block + "\n", _DELIVERY_STATUS_INJECTED
 
 
-def _gate_dispatch_brief(args: dict, workdir: str | None) -> tuple[dict | None, str]:
+def _gate_dispatch_brief(args: dict) -> tuple[dict | None, str]:
     """[USER-PATCH: backend-dispatch-brief-20260831] 派发执行单 fail-closed 门禁。
 
     D-20260831-003 / R-20260831-001：调用传 dispatch_brief（绝对路径）时，
@@ -934,7 +934,7 @@ def _handle_cc_agent_task(args: dict, **kw) -> str:
 
     # [USER-PATCH: backend-dispatch-brief-20260831] 派发单硬门禁：先于模板注入
     # 与 executor 初始化（最便宜的拒绝路径在前，不浪费 token/连接）。
-    brief_data, gate_error = _gate_dispatch_brief(args, workdir)
+    brief_data, gate_error = _gate_dispatch_brief(args)
     if gate_error:
         return tool_error(gate_error)
 
