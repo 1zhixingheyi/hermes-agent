@@ -185,10 +185,16 @@ def run_precheck(
         )
 
     url = base_url.rstrip("/") + "/v1/messages"
+    # [USER-PATCH: cc-precheck-gov1-20260823] 双格式适配(opencode.ai zen/go 端点):
+    # 1) content 用 anthropic 标准块数组——Go 端点对纯字符串 content 报 400
+    #    "Input cannot be empty"(上游 GLM 1214),块数组对所有 anthropic 兼容端点通用;
+    # 2) 加 user-agent——Cloudflare 1010 拦 Python urllib 默认 UA,探活须模拟
+    #    CC 真实请求形状(claude-cli 风格 UA)。
     payload = json.dumps({
         "model": model,
         "max_tokens": max_tokens,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user",
+                      "content": [{"type": "text", "text": prompt}]}],
     }).encode("utf-8")
     # Anthropic 兼容层双凭证头：x-api-key（官方）+ Authorization Bearer（GLM 中转）
     headers = {
@@ -196,6 +202,7 @@ def run_precheck(
         "anthropic-version": "2023-06-01",
         "x-api-key": api_key,
         "authorization": f"Bearer {api_key}",
+        "user-agent": "claude-cli/2.0.0 (external, cli)",
     }
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     try:

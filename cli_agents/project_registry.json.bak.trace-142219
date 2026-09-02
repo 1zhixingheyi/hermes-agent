@@ -1,0 +1,21 @@
+{
+  "_comment": "项目注册表——task-system MCP Server 的联邦扫描范围。加项目只需改此文件，不需改源码。格式：项目名 → 绝对路径",
+  "_format": "每行：\"项目名\": \"/绝对路径\"",
+  "projects": {
+    "agent-ops": "/home/liuyan/projects_wsl/mine/agent-ops",
+    "cognitive-system": "/home/liuyan/projects_wsl/mine/cognitive-system",
+    "daili": "/home/liuyan/projects_wsl/mine/tools/daili",
+    "composite-aircraft-structures": "/home/liuyan/projects_wsl/mine/composite-aircraft-structures",
+    "decision-graph": "/home/liuyan/projects_wsl/mine/decision-graph",
+    "glm-coding-team-rush": "/home/liuyan/projects_wsl/mine/GLM_Coding/glm-coding-team-rush",
+    "glm-coding-guard": "/home/liuyan/projects_wsl/mine/glm-coding-guard",
+    "harness-engineering": "/home/liuyan/projects_wsl/mine/harness-engineering",
+    "lianghua_V0": "/home/liuyan/projects_wsl/mine/lianghua_V0",
+    "methodology-system": "/home/liuyan/projects_wsl/mine/methodology-system",
+    "spec-kit-agent": "/home/liuyan/projects_wsl/mine/spec-kit-agent",
+    "task-system": "/home/liuyan/projects_wsl/mine/task-system",
+    "agent-loop-engineering": "/home/liuyan/projects_wsl/mine/agent-loop-engineering",
+    "deepseek-harness": "/home/liuyan/projects_wsl/mine/deepseek-harness",
+    "session-dashboard": "/home/liuyan/projects_wsl/mine/session-dashboard"
+  }
+}
