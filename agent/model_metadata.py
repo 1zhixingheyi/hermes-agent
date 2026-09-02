@@ -3079,8 +3079,38 @@ def get_model_context_length(
     7. Local server query (before hardcoded defaults for local endpoints)
     8. Hardcoded defaults (broad family patterns, longest-key-first)
     9. Default fallback (256K)"""
-    # 0. Explicit config override — user knows best
+    # 0. Explicit config override. Most providers allow an explicit value,
+    # but ChatGPT Codex OAuth is account/route constrained: the same model
+    # slug can have a larger window on the direct OpenAI API than Codex makes
+    # available to the authenticated ChatGPT account. Treat the configured
+    # value as a ceiling there, never as permission to exceed the authoritative
+    # Codex /models catalogue. This prevents stale values such as 1.5M from
+    # suppressing preflight compression on a route currently capped at 272K.
+    # [USER-PATCH: codex-oauth-ctx-cap-20260902]
     if config_context_length is not None and isinstance(config_context_length, int) and config_context_length > 0:
+        configured_provider = (provider or "").strip().lower()
+        if configured_provider in {"", "custom", "openrouter"} and base_url:
+            configured_provider = (
+                _infer_provider_from_url(base_url) or configured_provider
+            )
+        if configured_provider == "openai-codex":
+            codex_ctx, codex_source = (
+                _resolve_codex_oauth_context_length_with_source(
+                    model, access_token=api_key or "",
+                )
+            )
+            if codex_ctx and config_context_length > codex_ctx:
+                logger.warning(
+                    "Capping unsafe openai-codex context override for %s: "
+                    "configured=%s, authenticated_catalogue=%s (source=%s)",
+                    model,
+                    f"{config_context_length:,}",
+                    f"{codex_ctx:,}",
+                    codex_source or "unknown",
+                )
+                if base_url and codex_source == "live":
+                    save_context_length(model, base_url, codex_ctx)
+                return codex_ctx
         return config_context_length
 
     # 0a. MoA virtual provider — ``model`` is a preset name, not a real model,
