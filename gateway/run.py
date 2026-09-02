@@ -17891,13 +17891,55 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         # the pre-compression ones.
                                         _new_count = _msg_count
                                         _new_tokens = _approx_tokens
+                                        _hyg_noop_reason = "unknown"
+                                        _lock_signal = getattr(
+                                            _hyg_agent,
+                                            "_compression_skipped_due_to_lock",
+                                            None,
+                                        )
+                                        if _lock_signal is True or isinstance(
+                                            _lock_signal, str
+                                        ):
+                                            _hyg_noop_reason = "compression_lock"
+                                        else:
+                                            _hyg_comp = getattr(
+                                                _hyg_agent,
+                                                "context_compressor",
+                                                None,
+                                            )
+                                            if bool(
+                                                getattr(
+                                                    _hyg_comp,
+                                                    "_last_compress_aborted",
+                                                    False,
+                                                )
+                                            ):
+                                                _hyg_noop_reason = "summary_aborted"
+                                            _hyg_info = getattr(
+                                                _hyg_comp,
+                                                "should_compress_info",
+                                                None,
+                                            )
+                                            if (
+                                                _hyg_noop_reason == "unknown"
+                                                and callable(_hyg_info)
+                                            ):
+                                                try:
+                                                    _decision, _reason = _hyg_info(
+                                                        _approx_tokens
+                                                    )
+                                                    if not _decision and _reason:
+                                                        _hyg_noop_reason = str(_reason)
+                                                except Exception:
+                                                    pass
                                         logger.warning(
                                             "Gateway hygiene compression for session %s "
                                             "did not rotate or compact in place "
-                                            "(no session_db on the hygiene agent) — "
+                                            "(reason=%s) — "
                                             "preserving the original transcript instead "
                                             "of overwriting it with the summary (#21301).",
                                             session_entry.session_id,
+                                            _hyg_noop_reason,
                                         )
 
                                     logger.info(

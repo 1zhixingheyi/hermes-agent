@@ -1592,6 +1592,7 @@ class ContextCompressor(ContextEngine):
     def on_session_reset(self) -> None:
         """Reset all per-session state for /new or /reset."""
         super().on_session_reset()
+        self._clear_anti_thrash_recovery_deadline()
         self._context_probed = False
         self._context_probe_persistable = False
         self._previous_summary = None
@@ -1606,6 +1607,7 @@ class ContextCompressor(ContextEngine):
         self._last_compression_savings_pct = 100.0
         self._ineffective_compression_count = 0
         self._anti_thrash_recovery_deadline = 0.0
+        self._anti_thrash_recovery_wall_until = 0.0
         self._prellm_skip_count = 0
         self._fallback_compression_streak = 0
         self._verify_compaction_cleared_threshold = False
@@ -1877,6 +1879,7 @@ class ContextCompressor(ContextEngine):
         self._last_compression_savings_pct = 100.0
         self._ineffective_compression_count = 0
         self._anti_thrash_recovery_deadline = 0.0
+        self._anti_thrash_recovery_wall_until = 0.0
         self._prellm_skip_count = 0
         self._fallback_compression_streak = 0
         self._verify_compaction_cleared_threshold = False
@@ -1908,10 +1911,18 @@ class ContextCompressor(ContextEngine):
         self._ineffective_compression_count = 0
         self._prellm_skip_count = 0
         self._anti_thrash_recovery_deadline = 0.0
+        self._anti_thrash_recovery_wall_until = 0.0
         self._proactive_prune_rearm_tokens = 0
         self.get_active_compression_failure_cooldown()
         self._load_fallback_compression_streak()
         self._load_ineffective_compression_count()
+        self._load_anti_thrash_recovery_deadline()
+        if (
+            self._ineffective_compression_count < 2
+            and self._fallback_compression_streak < 2
+            and self._anti_thrash_recovery_wall_until > 0
+        ):
+            self._clear_anti_thrash_recovery_deadline()
         self._load_proactive_prune_rearm_tokens()
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
@@ -2035,6 +2046,90 @@ class ContextCompressor(ContextEngine):
         except Exception as exc:
             logger.debug("compression fallback streak persist failed (non-sqlite): %s", exc)
 
+    def _load_anti_thrash_recovery_deadline(self) -> None:
+        """Load the shared wall-clock probation deadline for this session."""
+        self._anti_thrash_recovery_wall_until = 0.0
+        session_db = getattr(self, "_session_db", None)
+        session_id = getattr(self, "_session_id", "")
+        getter = getattr(
+            session_db,
+            "get_compression_anti_thrash_recovery_until",
+            None,
+        )
+        if not session_id or not callable(getter):
+            return
+        try:
+            value = getter(session_id)
+            if value is not None:
+                self._anti_thrash_recovery_wall_until = max(0.0, float(value))
+        except (TypeError, ValueError, sqlite3.Error) as exc:
+            logger.debug("compression anti-thrash deadline lookup failed: %s", exc)
+        except Exception as exc:
+            logger.debug(
+                "compression anti-thrash deadline lookup failed (non-sqlite): %s",
+                exc,
+            )
+
+    def _arm_anti_thrash_recovery_deadline(self, now_monotonic: float) -> None:
+        """Arm one recovery window shared by every agent on the session.
+
+        The monotonic deadline drives decisions inside this process.  Its
+        wall-clock twin lives in ``state.db`` so a fresh gateway-hygiene agent
+        observes the original window instead of starting another five minutes.
+        """
+        now_wall = time.time()
+        wall_until = self._anti_thrash_recovery_wall_until
+        if wall_until <= 0.0:
+            proposed = now_wall + self._ANTI_THRASH_RECOVERY_SECONDS
+            wall_until = proposed
+            session_db = getattr(self, "_session_db", None)
+            session_id = getattr(self, "_session_id", "")
+            armer = getattr(
+                session_db,
+                "arm_compression_anti_thrash_recovery",
+                None,
+            )
+            if session_id and callable(armer):
+                try:
+                    wall_until = float(armer(session_id, proposed))
+                except (TypeError, ValueError, sqlite3.Error) as exc:
+                    logger.debug(
+                        "compression anti-thrash deadline persist failed: %s",
+                        exc,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "compression anti-thrash deadline persist failed "
+                        "(non-sqlite): %s",
+                        exc,
+                    )
+            self._anti_thrash_recovery_wall_until = wall_until
+        remaining = max(0.0, wall_until - now_wall)
+        self._anti_thrash_recovery_deadline = now_monotonic + remaining
+
+    def _clear_anti_thrash_recovery_deadline(self) -> None:
+        """Clear both local and durable anti-thrash recovery clocks."""
+        self._anti_thrash_recovery_deadline = 0.0
+        self._anti_thrash_recovery_wall_until = 0.0
+        session_db = getattr(self, "_session_db", None)
+        session_id = getattr(self, "_session_id", "")
+        clearer = getattr(
+            session_db,
+            "clear_compression_anti_thrash_recovery",
+            None,
+        )
+        if not session_id or not callable(clearer):
+            return
+        try:
+            clearer(session_id)
+        except sqlite3.Error as exc:
+            logger.debug("compression anti-thrash deadline clear failed: %s", exc)
+        except Exception as exc:
+            logger.debug(
+                "compression anti-thrash deadline clear failed (non-sqlite): %s",
+                exc,
+            )
+
     def _load_ineffective_compression_count(self) -> None:
         """Load the durable anti-thrash strike count for the bound session.
 
@@ -2083,10 +2178,26 @@ class ContextCompressor(ContextEngine):
         Persists only on change so the reset issued by every ordinary fitting
         response (already-zero -> zero) never costs a DB write.
         """
+        _recovery_armed = (
+            self._anti_thrash_recovery_deadline > 0
+            or self._anti_thrash_recovery_wall_until > 0
+        )
         if count == self._ineffective_compression_count:
+            if (
+                _recovery_armed
+                and count < 2
+                and self._fallback_compression_streak < 2
+            ):
+                self._clear_anti_thrash_recovery_deadline()
             return
         self._ineffective_compression_count = count
         self._persist_ineffective_compression_count()
+        if (
+            _recovery_armed
+            and count < 2
+            and self._fallback_compression_streak < 2
+        ):
+            self._clear_anti_thrash_recovery_deadline()
 
     def record_completed_compaction(
         self, *, used_fallback: bool = False, feasibility_skip: bool = False,
@@ -2127,6 +2238,15 @@ class ContextCompressor(ContextEngine):
         elif self._fallback_compression_streak:
             self._fallback_compression_streak = 0
         self._persist_fallback_compression_streak()
+        if (
+            self._fallback_compression_streak < 2
+            and self._ineffective_compression_count < 2
+            and (
+                self._anti_thrash_recovery_deadline > 0
+                or self._anti_thrash_recovery_wall_until > 0
+            )
+        ):
+            self._clear_anti_thrash_recovery_deadline()
 
     def get_active_compression_failure_cooldown(
         self,
@@ -2377,6 +2497,7 @@ class ContextCompressor(ContextEngine):
         if runtime_changed:
             self._fallback_compression_streak = 0
             self._persist_fallback_compression_streak()
+            self._clear_anti_thrash_recovery_deadline()
             # Failure cooldowns are scoped to the model/provider that failed.
             # A switch must give the new runtime an immediate summary attempt.
             self._clear_compression_failure_cooldown()
@@ -2676,11 +2797,11 @@ class ContextCompressor(ContextEngine):
         self._last_compression_savings_pct: float = 100.0
         self._ineffective_compression_count: int = 0
         # Monotonic deadline after which a tripped anti-thrash guard grants
-        # one probation probe (#14694). 0.0 = clock not armed. Armed lazily on
-        # the first blocked evaluation; deliberately NOT durable, so a process
-        # restart with a persisted tripped counter (#69872) waits a full fresh
-        # window before probing (#54923: restart must never disarm a guard).
+        # one probation probe (#14694). 0.0 = clock not armed. The matching
+        # wall-clock deadline is persisted so short-lived gateway hygiene
+        # agents cannot restart this clock forever on every turn.
         self._anti_thrash_recovery_deadline: float = 0.0
+        self._anti_thrash_recovery_wall_until: float = 0.0
         # Pre-LLM feasibility skips (#60451). Observability only; NEVER feeds
         # the ineffectiveness strike latch or the fallback streak breaker.
         self._prellm_skip_count: int = 0
@@ -2948,8 +3069,31 @@ class ContextCompressor(ContextEngine):
         if tokens < self.threshold_tokens:
             return False, None
         if self._automatic_compression_blocked():
-            return False, self._compression_block_reason() or "blocked"
+            reason = self._compression_block_reason() or "blocked"
+            # Anti-thrash is a rate limiter, not permission to send an input
+            # the provider cannot accept. Once the prompt consumes the hard
+            # input budget, allow one emergency compaction attempt immediately.
+            # Summary-failure cooldowns remain authoritative and are never
+            # bypassed here.
+            if reason == "ineffective" and self.is_at_hard_input_limit(tokens):
+                return True, None
+            return False, reason
         return True, None
+
+    def is_at_hard_input_limit(self, prompt_tokens: Any) -> bool:
+        """Return True when the prompt meets/exceeds the provider input budget."""
+        try:
+            tokens = int(prompt_tokens)
+            context_length = int(self.context_length or 0)
+            reserved_output = int(self.max_tokens or 0)
+        except (TypeError, ValueError):
+            return False
+        if context_length <= 0:
+            return False
+        input_budget = context_length - max(0, reserved_output)
+        if input_budget <= 0:
+            input_budget = context_length
+        return tokens >= input_budget
 
     def _compression_block_reason(self) -> "str | None":
         """Return a human-readable reason for the current automatic-compaction
@@ -3044,26 +3188,24 @@ class ContextCompressor(ContextEngine):
         # the worst case in the truly-incompressible state is one compaction
         # attempt per recovery window — bounded, not thrash.
         #
-        # The clock is armed lazily on the first BLOCKED evaluation rather
-        # than persisted at trip time: a fresh process that loads a durable
-        # tripped counter (#69872) therefore starts a full window blocked,
-        # preserving the restart-must-not-disarm contract (#54923).
+        # The clock is armed lazily on the first BLOCKED evaluation. Its
+        # wall-clock deadline is persisted atomically, so a process restart
+        # neither disarms the guard nor restarts the window, and a series of
+        # short-lived gateway hygiene agents eventually reaches probation.
         if (
             self._ineffective_compression_count >= 2
             or self._fallback_compression_streak >= 2
         ):
             _now = time.monotonic()
             if self._anti_thrash_recovery_deadline <= 0.0:
-                self._anti_thrash_recovery_deadline = (
-                    _now + self._ANTI_THRASH_RECOVERY_SECONDS
-                )
-            elif _now >= self._anti_thrash_recovery_deadline:
-                self._anti_thrash_recovery_deadline = 0.0
+                self._arm_anti_thrash_recovery_deadline(_now)
+            if _now >= self._anti_thrash_recovery_deadline:
                 if self._ineffective_compression_count >= 2:
                     self._record_ineffective_compression_verdict(1)
                 if self._fallback_compression_streak >= 2:
                     self._fallback_compression_streak = 1
                     self._persist_fallback_compression_streak()
+                self._clear_anti_thrash_recovery_deadline()
                 if not self.quiet_mode:
                     logger.info(
                         "Anti-thrashing recovery: %.0fs elapsed since the "
@@ -3090,6 +3232,7 @@ class ContextCompressor(ContextEngine):
         # or a fitting real-usage reading) — disarm any pending recovery clock
         # so a LATER trip starts its own full window.
         self._anti_thrash_recovery_deadline = 0.0
+        self._anti_thrash_recovery_wall_until = 0.0
         return False
 
     # ------------------------------------------------------------------

@@ -626,7 +626,10 @@ class HermesTokenStorage:
         client_path = self._client_info_path()
         if not client_path.exists():
             return False
-        backup = client_path.with_name(client_path.name + ".bak")
+        from hermes_constants import get_hermes_home as _ghh
+        _bak_dir = _ghh() / "backups" / "source"
+        _bak_dir.mkdir(parents=True, exist_ok=True)
+        backup = _bak_dir / f"{client_path.name}.bak"
         try:
             backup.write_bytes(client_path.read_bytes())
         except OSError as exc:  # non-fatal — proceed with the removal anyway

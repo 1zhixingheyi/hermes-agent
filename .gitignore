@@ -197,7 +197,12 @@ native/fts5_cjk/*.so
 # interrupted; consumed by launch-time recovery. Never commit it (was tracked
 # by accident via 3a69e34702, removed in the #72002 salvage).
 .lazy-refresh-incomplete
-
 # [USER-PATCH: cc-backend-followup-20260830] CC SDK debug logs (per-client
 # debug-file written into cwd; also produced by test runs / stalled prod runs)
 cc_debug_sdk_*.log
+
+# Debug logs and build artifacts (never tracked)
+/backups/cc_debug/
+*.bak
+UNKNOWN.egg-info/
+__pycache__/

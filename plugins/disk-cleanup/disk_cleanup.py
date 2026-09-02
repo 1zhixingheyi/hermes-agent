@@ -131,7 +131,10 @@ def save_tracked(tracked: List[Dict[str, Any]]) -> None:
     tmp = tf.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(tracked, indent=2), encoding="utf-8")
     if tf.exists():
-        shutil.copy2(tf, tf.with_suffix(".json.bak"))
+        from hermes_constants import get_hermes_home as _ghh
+        _bak_dir = _ghh() / "backups" / "plugins"
+        _bak_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tf, _bak_dir / tf.with_suffix(".json.bak").name)
     tmp.replace(tf)
 
 

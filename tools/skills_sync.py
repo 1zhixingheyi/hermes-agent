@@ -741,7 +741,7 @@ def sync_skills(quiet: bool = False) -> dict:
         # dest is gone — without this, the "in manifest but not on disk"
         # branch below misreads the skill as user-deleted and it silently
         # vanishes from discovery.
-        _orphan = dest.with_suffix(".bak")
+        _orphan = (get_hermes_home() / "backups" / "source" / f"{dest.name}.bak")
         if _orphan.exists() and not dest.exists():
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -870,7 +870,7 @@ def sync_skills(quiet: bool = False) -> dict:
             if bundled_hash != origin_hash:
                 try:
                     # Move old copy to a backup so we can restore on failure
-                    backup = dest.with_suffix(".bak")
+                    backup = (get_hermes_home() / "backups" / "source" / f"{dest.name}.bak")
                     # A stale backup left by an earlier failure would make
                     # shutil.move() nest dest *inside* it (or fail outright)
                     # and would poison the restore path below. The current

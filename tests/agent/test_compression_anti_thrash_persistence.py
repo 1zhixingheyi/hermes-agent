@@ -60,13 +60,14 @@ class TestCounterRoundTripsBindSessionState:
             first._verify_compaction_cleared_threshold = True
             first.update_from_response({"prompt_tokens": first.threshold_tokens + 1})
         assert first._ineffective_compression_count == 2
-        assert first.should_compress(10**9) is False
+        over_threshold_but_below_hard_limit = first.threshold_tokens + 1
+        assert first.should_compress(over_threshold_but_below_hard_limit) is False
 
         # Process restart: a brand-new compressor binds the same session.
         second = _compressor(db, "s1")
         assert second.compression_count == 0  # the #54923 precondition
         assert second._ineffective_compression_count == 2
-        assert second.should_compress(10**9) is False, (
+        assert second.should_compress(over_threshold_but_below_hard_limit) is False, (
             "a fresh compressor on a resumed session must inherit the "
             "tripped anti-thrash guard instead of re-compacting"
         )

@@ -2273,10 +2273,40 @@ def compress_context(
             None,
         )
         if callable(blocked) and blocked(agent.context_compressor):
-            existing_prompt = getattr(agent, "_cached_system_prompt", None)
-            if not existing_prompt:
-                existing_prompt = agent._build_system_prompt(system_message)
-            return messages, existing_prompt
+            _block_reason_fn = getattr(
+                agent.context_compressor,
+                "_compression_block_reason",
+                None,
+            )
+            _block_reason = (
+                _block_reason_fn() if callable(_block_reason_fn) else "blocked"
+            )
+            _at_hard_limit_fn = getattr(
+                agent.context_compressor,
+                "is_at_hard_input_limit",
+                None,
+            )
+            _emergency_pressure = bool(
+                _block_reason == "ineffective"
+                and callable(_at_hard_limit_fn)
+                and _at_hard_limit_fn(approx_tokens)
+            )
+            if _emergency_pressure:
+                logger.warning(
+                    "Anti-thrash guard overridden at the hard input limit: "
+                    "session=%s tokens=~%s context=%s reserved_output=%s. "
+                    "Attempting emergency compaction instead of sending a "
+                    "request the provider cannot accept.",
+                    agent.session_id or "none",
+                    f"{approx_tokens:,}" if approx_tokens is not None else "unknown",
+                    getattr(agent.context_compressor, "context_length", "unknown"),
+                    getattr(agent.context_compressor, "max_tokens", None) or 0,
+                )
+            else:
+                existing_prompt = getattr(agent, "_cached_system_prompt", None)
+                if not existing_prompt:
+                    existing_prompt = agent._build_system_prompt(system_message)
+                return messages, existing_prompt
 
     # Lazy feasibility check — run the auxiliary-provider probe + context
     # length lookup just-in-time on the first compression attempt instead of

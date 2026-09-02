@@ -3594,6 +3594,19 @@ def test_find_session_by_origin_matching_rules(db):
 
 
 
+def test_compression_anti_thrash_recovery_deadline_is_first_writer_wins(db):
+    db.create_session("anti-thrash", "cli")
+
+    assert db.get_compression_anti_thrash_recovery_until("anti-thrash") is None
+    assert db.arm_compression_anti_thrash_recovery("anti-thrash", 1300.0) == 1300.0
+    # A later short-lived agent must not extend the already-armed window.
+    assert db.arm_compression_anti_thrash_recovery("anti-thrash", 1600.0) == 1300.0
+    assert db.get_compression_anti_thrash_recovery_until("anti-thrash") == 1300.0
+
+    db.clear_compression_anti_thrash_recovery("anti-thrash")
+    assert db.get_compression_anti_thrash_recovery_until("anti-thrash") is None
+
+
 def test_refresh_compression_lock_requires_holder_and_preserves_reclaimability(db, monkeypatch):
     db.create_session("s1", "cli")
 

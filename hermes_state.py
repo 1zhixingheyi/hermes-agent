@@ -5166,6 +5166,94 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         self._execute_write(_do)
 
+    def get_compression_anti_thrash_recovery_until(
+        self,
+        session_id: str,
+    ) -> Optional[float]:
+        """Return the persisted anti-thrash probation deadline, if armed.
+
+        Unlike the summary-failure cooldown, an expired deadline remains
+        meaningful: it tells a fresh short-lived agent that the full recovery
+        window has already elapsed and that one compression probe is due.
+        The compressor clears the row when it grants that probe or when the
+        strike counters are otherwise reset.
+        """
+        if not session_id:
+            return None
+        with self._lock:
+            conn = self._conn
+            if conn is None:
+                return None
+            row = conn.execute(
+                "SELECT compression_anti_thrash_recovery_until "
+                "FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        value = (
+            row["compression_anti_thrash_recovery_until"]
+            if isinstance(row, sqlite3.Row)
+            else row[0]
+        )
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def arm_compression_anti_thrash_recovery(
+        self,
+        session_id: str,
+        recovery_until: float,
+    ) -> float:
+        """Atomically arm, but never extend, an anti-thrash recovery window.
+
+        Gateway hygiene and other one-shot callers may construct a fresh
+        compressor for every attempt.  ``COALESCE`` makes the first caller's
+        wall-clock deadline authoritative for all later agents, so repeatedly
+        creating agents cannot restart the recovery clock forever.
+        """
+        normalized = float(recovery_until)
+        if not session_id:
+            return normalized
+
+        def _do(conn):
+            conn.execute(
+                "UPDATE sessions SET compression_anti_thrash_recovery_until = "
+                "COALESCE(compression_anti_thrash_recovery_until, ?) "
+                "WHERE id = ?",
+                (normalized, session_id),
+            )
+            row = conn.execute(
+                "SELECT compression_anti_thrash_recovery_until "
+                "FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return normalized
+            value = (
+                row["compression_anti_thrash_recovery_until"]
+                if isinstance(row, sqlite3.Row)
+                else row[0]
+            )
+            return float(value) if value is not None else normalized
+
+        return self._execute_write(_do)
+
+    def clear_compression_anti_thrash_recovery(self, session_id: str) -> None:
+        """Disarm the persisted anti-thrash probation deadline."""
+        if not session_id:
+            return
+
+        def _do(conn):
+            conn.execute(
+                "UPDATE sessions SET compression_anti_thrash_recovery_until = NULL "
+                "WHERE id = ?",
+                (session_id,),
+            )
+
+        self._execute_write(_do)
+
     # ──────────────────────────────────────────────────────────────────────
     # Compression locks
     # ──────────────────────────────────────────────────────────────────────

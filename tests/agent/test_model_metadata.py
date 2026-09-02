@@ -369,6 +369,89 @@ class TestCodexOAuthContextLength:
         import agent.model_metadata as mm
         mm._codex_oauth_context_cache = {}
 
+    def test_authenticated_catalogue_caps_unsafe_explicit_override(self):
+        """A stale 1.5M setting cannot raise an OAuth route capped at 272K."""
+        from agent.model_metadata import get_model_context_length
+
+        with patch(
+            "agent.model_metadata._resolve_codex_oauth_context_length_with_source",
+            return_value=(272_000, "live"),
+        ) as mock_resolve, patch(
+            "agent.model_metadata.save_context_length"
+        ) as mock_save:
+            ctx = get_model_context_length(
+                "gpt-5.6-sol",
+                base_url="https://chatgpt.com/backend-api/codex",
+                api_key="account-token",
+                config_context_length=1_500_000,
+                provider="openai-codex",
+            )
+
+        assert ctx == 272_000
+        mock_resolve.assert_called_once_with(
+            "gpt-5.6-sol", access_token="account-token"
+        )
+        mock_save.assert_called_once_with(
+            "gpt-5.6-sol",
+            "https://chatgpt.com/backend-api/codex",
+            272_000,
+        )
+
+    def test_explicit_override_may_remain_below_authenticated_limit(self):
+        """Operators may deliberately keep a more conservative local cap."""
+        from agent.model_metadata import get_model_context_length
+
+        with patch(
+            "agent.model_metadata._resolve_codex_oauth_context_length_with_source",
+            return_value=(272_000, "live"),
+        ), patch("agent.model_metadata.save_context_length") as mock_save:
+            ctx = get_model_context_length(
+                "gpt-5.6-sol",
+                base_url="https://chatgpt.com/backend-api/codex",
+                api_key="account-token",
+                config_context_length=200_000,
+                provider="openai-codex",
+            )
+
+        assert ctx == 200_000
+        mock_save.assert_not_called()
+
+    def test_direct_openai_api_override_is_not_codex_capped(self):
+        """The 1.05M direct API route remains independent from Codex OAuth."""
+        from agent.model_metadata import get_model_context_length
+
+        with patch(
+            "agent.model_metadata._resolve_codex_oauth_context_length_with_source"
+        ) as mock_resolve:
+            ctx = get_model_context_length(
+                "gpt-5.6-sol",
+                base_url="https://api.openai.com/v1",
+                api_key="api-key",
+                config_context_length=1_050_000,
+                provider="openai",
+            )
+
+        assert ctx == 1_050_000
+        mock_resolve.assert_not_called()
+
+    def test_future_oauth_expansion_allows_matching_explicit_limit(self):
+        """A future entitlement expansion is accepted when the catalogue says so."""
+        from agent.model_metadata import get_model_context_length
+
+        with patch(
+            "agent.model_metadata._resolve_codex_oauth_context_length_with_source",
+            return_value=(1_050_000, "live"),
+        ):
+            ctx = get_model_context_length(
+                "gpt-5.6-sol",
+                base_url="https://chatgpt.com/backend-api/codex",
+                api_key="account-token",
+                config_context_length=1_050_000,
+                provider="openai-codex",
+            )
+
+        assert ctx == 1_050_000
+
 
 
     def test_live_catalogue_cache_is_scoped_to_access_token(self):

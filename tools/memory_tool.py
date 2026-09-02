@@ -860,8 +860,12 @@ class MemoryStore:
         # Drift confirmed — snapshot the file so the operator can recover
         # whatever the external writer added, then return the .bak path so
         # the caller can refuse the mutation.
+        # [USER-PATCH: bak-unified-dir-20260812] 备份统一到 backups/source/
         ts = int(time.time())
-        bak_path = path.with_suffix(path.suffix + f".bak.{ts}")
+        from hermes_constants import get_hermes_home
+        _bak_dir = get_hermes_home() / "backups" / "source"
+        _bak_dir.mkdir(parents=True, exist_ok=True)
+        bak_path = _bak_dir / f"{path.name}.bak.{ts}"
         try:
             bak_path.write_text(raw, encoding="utf-8")
         except (OSError, IOError):

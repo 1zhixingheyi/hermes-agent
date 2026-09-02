@@ -2968,9 +2968,11 @@ def run_setup_wizard(args):
     config_path = get_config_path()
     if config_path.exists():
         from datetime import datetime as _dt
-        _backup_path = config_path.with_suffix(
-            f".yaml.bak.{_dt.now().strftime('%Y%m%d_%H%M%S')}"
-        )
+        # [USER-PATCH: bak-unified-dir-20260812] 备份统一到 backups/config/
+        from hermes_constants import get_hermes_home as _ghh
+        _bak_dir = _ghh() / "backups" / "config"
+        _bak_dir.mkdir(parents=True, exist_ok=True)
+        _backup_path = _bak_dir / f"{config_path.name}.bak.{_dt.now().strftime('%Y%m%d_%H%M%S')}"
         try:
             import shutil
             shutil.copy2(config_path, _backup_path)
