@@ -764,8 +764,13 @@ class CheckpointManager:
 
         abs_dir = str(_normalize_path(working_dir))
 
-        # Skip root, home, and other overly broad directories
-        if abs_dir in {"/", str(Path.home())}:
+        # Skip root, home, and other overly broad directories.
+        # /tmp included: it holds systemd-private-* dirs (permission
+        # denied) and transient scratch repos that break `git add -A`
+        # (real incident 2026-09-02, session 20260901_204504).
+        _broad = {"/", "/tmp", "/var", "/usr", "/etc", "/opt", "/srv",
+                  "/mnt", "/media", "/proc", "/sys", "/dev", "/run"}
+        if abs_dir in _broad or abs_dir == str(Path.home()):
             logger.debug("Checkpoint skipped: directory too broad (%s)", abs_dir)
             return False
 
