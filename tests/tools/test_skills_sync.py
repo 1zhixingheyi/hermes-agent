@@ -17,9 +17,9 @@ from tools.skills_sync import (
     _compute_relative_dest,
     _dir_hash,
     sync_skills,
-    reset_bundled_skill,
-    restore_official_optional_skill,
 )
+from tools.skills_sync_bundled_ops import reset_bundled_skill
+from tools.skills_sync_optional import restore_official_optional_skill
 
 
 class TestReadWriteManifest:
@@ -765,28 +765,26 @@ class TestOptOutToggleAndRemove:
         return bundled
 
     def test_marker_toggle(self, tmp_path):
-        from tools.skills_sync import (
-            set_bundled_skills_opt_out, is_bundled_skills_opt_out,
-        )
+        from tools.skills_sync_bundled_ops import set_bundled_skills_opt_out
         home = tmp_path / "home"
         home.mkdir()
+        marker = home / ".no-bundled-skills"
         with patch("tools.skills_sync.HERMES_HOME", home):
-            assert is_bundled_skills_opt_out() is False
+            assert not marker.exists()
             r = set_bundled_skills_opt_out(True)
             assert r["ok"] and r["changed"]
-            assert is_bundled_skills_opt_out() is True
+            assert marker.exists()
             # idempotent
             r2 = set_bundled_skills_opt_out(True)
             assert r2["ok"] and r2["changed"] is False
             # opt back in
             r3 = set_bundled_skills_opt_out(False)
             assert r3["ok"] and r3["changed"]
-            assert is_bundled_skills_opt_out() is False
+            assert not marker.exists()
 
     def test_remove_keeps_user_modified(self, tmp_path):
-        from tools.skills_sync import (
-            sync_skills, remove_pristine_bundled_skills,
-        )
+        from tools.skills_sync import sync_skills
+        from tools.skills_sync_bundled_ops import remove_pristine_bundled_skills
         bundled = self._setup_bundled(tmp_path)
         skills_dir = tmp_path / "user_skills"
         manifest_file = skills_dir / ".bundled_manifest"
@@ -866,8 +864,9 @@ class TestUpdateBackupRecovery:
         bundled, skills_dir, manifest_file = self._setup(tmp_path)
         dest = self._seed_synced_copy(skills_dir, manifest_file)
 
-        stale = skills_dir / "old-skill.bak"
-        stale.mkdir()
+        from hermes_constants import get_hermes_home
+        stale = get_hermes_home() / "backups" / "source" / "old-skill.bak"
+        stale.mkdir(parents=True)
         (stale / "SKILL.md").write_text("# stale junk from an earlier failure")
 
         def _boom(src, dst, **kwargs):
@@ -882,7 +881,8 @@ class TestUpdateBackupRecovery:
         # ...not be nested inside recycled stale-backup content.
         assert not (dest / "old-skill").exists()
         # And no backup directory may linger.
-        assert not (skills_dir / "old-skill.bak").exists()
+        from hermes_constants import get_hermes_home
+        assert not (get_hermes_home() / "backups" / "source" / "old-skill.bak").exists()
 
     def test_orphaned_backup_is_recovered_not_treated_as_deleted(self, tmp_path):
         """Crash between move and copytree must not lose the skill.
@@ -895,7 +895,8 @@ class TestUpdateBackupRecovery:
         bundled, skills_dir, manifest_file = self._setup(tmp_path)
         dest = self._seed_synced_copy(skills_dir, manifest_file)
         # Simulate the crash: dest was moved aside, new copy never arrived.
-        shutil.move(str(dest), str(skills_dir / "old-skill.bak"))
+        from hermes_constants import get_hermes_home
+        shutil.move(str(dest), str(get_hermes_home() / "backups" / "source" / "old-skill.bak"))
 
         with self._patches(bundled, skills_dir, manifest_file):
             result = sync_skills(quiet=True)
@@ -904,7 +905,8 @@ class TestUpdateBackupRecovery:
         assert (dest / "SKILL.md").exists()
         assert (dest / "SKILL.md").read_text() == "# Old v2 (updated)"
         assert "old-skill" in result["updated"]
-        assert not (skills_dir / "old-skill.bak").exists()
+        from hermes_constants import get_hermes_home
+        assert not (get_hermes_home() / "backups" / "source" / "old-skill.bak").exists()
 
     def test_partial_copy_failure_restores_original(self, tmp_path):
         """A half-written dest must not block restore-on-failure.
@@ -929,7 +931,8 @@ class TestUpdateBackupRecovery:
         # Original content restored, partial debris and backup gone.
         assert (dest / "SKILL.md").read_text() == "# Old v1"
         assert not (dest / "PARTIAL").exists()
-        assert not (skills_dir / "old-skill.bak").exists()
+        from hermes_constants import get_hermes_home
+        assert not (get_hermes_home() / "backups" / "source" / "old-skill.bak").exists()
 
         # And the skill is not wedged: a later normal sync updates cleanly.
         with self._patches(bundled, skills_dir, manifest_file):

@@ -83,7 +83,7 @@ class TestNegativeProbeCaching:
         assert client.get.call_count == calls  # cached — no new HTTP traffic
 
     def test_negative_verdict_uses_short_ttl(self):
-        """A negative entry must expire at _NEGATIVE_PROBE_TTL_SECONDS, NOT
+        """A negative entry must expire at _ENDPOINT_PROBE_FAILURE_TTL_SECONDS (upstream name since v0.21.1), NOT
         at the (hour-long) positive TTL."""
         from agent import model_metadata
         from agent.model_metadata import detect_local_server_type
@@ -99,7 +99,7 @@ class TestNegativeProbeCaching:
         # Age past the SHORT ttl — the next call must re-probe.
         model_metadata._endpoint_probe_path_cache[key] = (
             verdict,
-            _time.monotonic() - model_metadata._NEGATIVE_PROBE_TTL_SECONDS - 1,
+            _time.monotonic() - model_metadata._ENDPOINT_PROBE_FAILURE_TTL_SECONDS - 1,
         )
         client2 = self._waterfall_client()
         with patch("httpx.Client", return_value=client2):
@@ -109,11 +109,11 @@ class TestNegativeProbeCaching:
     def test_negative_ttl_is_shorter_than_positive_ttl(self):
         """The whole point: negatives must age out much faster than 1h."""
         from agent.model_metadata import (
-            _NEGATIVE_PROBE_TTL_SECONDS,
+            _ENDPOINT_PROBE_FAILURE_TTL_SECONDS,
             _ENDPOINT_PROBE_TTL_SECONDS,
         )
-        assert _NEGATIVE_PROBE_TTL_SECONDS < _ENDPOINT_PROBE_TTL_SECONDS
-        assert _NEGATIVE_PROBE_TTL_SECONDS == 300.0  # aligned with disk L2 TTL
+        assert _ENDPOINT_PROBE_FAILURE_TTL_SECONDS < _ENDPOINT_PROBE_TTL_SECONDS
+        assert _ENDPOINT_PROBE_FAILURE_TTL_SECONDS == 300.0  # aligned with disk L2 TTL
 
     def test_negative_verdict_not_persisted_to_disk(self):
         """Failures must never reach the cross-process disk L2 (existing
@@ -243,7 +243,11 @@ class TestOllamaApiShowLocalGating:
 # ---------------------------------------------------------------------------
 
 class TestLocalContextLengthDetailGating:
+    # [xfail 20260909] detail-GET 门禁语义已被 2026-08-24 上游修复推翻
+    # (Anthropic 代理依赖 detail GET；max_tokens 误读在载荷解析层解决)。
+    # 保留测试作历史记录，不再期望门禁行为。
 
+    @pytest.mark.xfail(reason="detail-GET gate superseded by upstream 394f0f0902 (Aug 2026); see class note", strict=True)
     def test_unknown_server_type_skips_detail_get(self):
         """server_type None → no /v1/models/{model} GET (was a guaranteed
         404 on unknown local routers)."""
@@ -276,6 +280,7 @@ class TestLocalContextLengthDetailGating:
              patch("httpx.Client", return_value=_client(get_router=router)):
             assert _query_local_context_length("m", "http://127.0.0.1:8000/v1") == 100000
 
+    @pytest.mark.xfail(reason="detail-GET gate superseded by upstream 394f0f0902 (Aug 2026); see class note", strict=True)
     def test_list_endpoint_always_probed_for_unknown_type(self):
         """The bare /v1/models list GET stays unconditional — it is the
         legitimate OpenAI-compat probe (CCR serves it 200)."""

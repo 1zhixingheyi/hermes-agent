@@ -421,7 +421,7 @@ def test_background_runner_projection_failure_falls_back(monkeypatch, tmp_path):
 
 def test_formatter_renders_projected_body_and_ref():
     """gateway 通知：RESULT 段用投影正文，附 CC session + result_ref 行。"""
-    from tools.process_registry import _format_async_delegation
+    from tools.process_registry_notifications import _format_async_delegation  # v0.21.1: renderer moved out of process_registry
 
     evt = {
         "type": "async_delegation",
@@ -442,7 +442,7 @@ def test_formatter_renders_projected_body_and_ref():
 
 def test_formatter_legacy_event_unchanged():
     """老事件（普通 delegate_task，无 result_text）渲染路径不变。"""
-    from tools.process_registry import _format_async_delegation
+    from tools.process_registry_notifications import _format_async_delegation  # v0.21.1: renderer moved out of process_registry
 
     evt = {
         "type": "async_delegation", "delegation_id": "d2", "session_key": "",
