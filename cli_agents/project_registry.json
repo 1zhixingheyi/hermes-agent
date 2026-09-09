@@ -2,10 +2,11 @@
   "_generated": {
     "notice": "GENERATED: DO NOT EDIT",
     "schema_version": "1.0.0",
-    "source_sha256": "3b070ce98b29aa2a0de510524174359b3b0c7db68aa95be8c5ae305d912c3647",
-    "projection_sha256": "a6f3be3b31e2d4f901df0b46c01c02723b8ce32122c0a2c523de8ddd4cf5e683"
+    "source_sha256": "01e06076f31db6faa0bc5abce72334e320129ec5f709d55a3f35277294a57bbe",
+    "projection_sha256": "c874503cfa2ac73c21418cbb12bac3d48fba5578c06b56a55b71a0c594fb6ddb"
   },
   "projects": {
+    "agent-effectiveness": "/home/liuyan/projects_wsl/mine/agent-effectiveness",
     "agent-loop-engineering": "/home/liuyan/projects_wsl/mine/agent-loop-engineering",
     "agent-ops": "/home/liuyan/projects_wsl/mine/agent-ops",
     "cognitive-system": "/home/liuyan/projects_wsl/mine/cognitive-system",
